@@ -1,28 +1,31 @@
 # Manager 账号共享
 
-账号共享由 Manager 的共享 Relay 负责跨网络转发。两台 Manager 只需要访问同一个 Relay；它们不建立应用层的点对点连接，也不要求公网 IP。Relay 只转发公开目录、请求状态和端到端密文包。
+一个好友组使用一个共享入口。比如由 A 设备运行 Relay，A、B、C 都使用 A 的地址。A 和 B 配对一次就可以互相共享，A 也可以用同一入口给 C 共享。B 和 C 各用自己的设备令牌，分别确认收到的凭据版本并回传用量。其他好友组可以运行自己的 Relay。
 
-Docker、Linux 裸机、Windows 和 macOS 使用同一套 Relay HTTP API、加密 envelope 和租约状态机。部署方式只决定 Gateway 如何监听端口、如何自启动以及状态目录如何持久化；Manager 客户端不应根据设备类型切换共享逻辑。
+## 在一台设备上运行 Relay
 
-## Relay 配置
+独立的 `manager-sharing-relay` 运行在任一成员设备上，提供配对、续期快照、限时借出和用量同步。每个账号仍由持有 refresh token 的主设备续期。托管设备离线时，组内暂停同步，各设备可以继续用已收到且未过期的凭据。
 
-在运行 `manager-gateway` 的服务上设置：
+使用 Node.js 22.5+，在托管设备的私有环境中设置 `MANAGER_GATEWAY_SHARING_BOOTSTRAP_TOKEN`。在 Linux 或 macOS 上通过 Tailscale 提供访问，可从仓库根目录启动。
 
-```dotenv
-MANAGER_GATEWAY_HOST=0.0.0.0
-MANAGER_GATEWAY_PORT=43118
-MANAGER_GATEWAY_TOKEN=<gateway-token>
-MANAGER_GATEWAY_SHARING_BOOTSTRAP_TOKEN=<private-enrollment-token>
-MANAGER_GATEWAY_SHARING_STATE_DIR=<persistent-private-state-directory>
+```bash
+MANAGER_GATEWAY_HOST="$(tailscale ip -4)" npm --prefix integrations/manager-gateway run start:sharing
 ```
 
-非回环监听仍必须使用 HTTPS 或私有网络，并设置 `MANAGER_GATEWAY_TOKEN`。共享 Relay 的状态目录应只允许运行 Gateway 的用户读写。
+从打包产物运行时，在同样的环境中执行以下命令。
 
-`MANAGER_GATEWAY_PORT` 是服务内部端口；对外暴露的端口可以不同，但所有设备最终只配置同一个完整 URL。在每个 Manager 中配置：
+```bash
+MANAGER_GATEWAY_HOST="$(tailscale ip -4)" \
+  npm exec --yes --package=./codex-accounts-manager-gateway-0.1.0.tgz -- manager-sharing-relay
+```
+
+默认监听 `127.0.0.1:43120`，状态保存在 `~/.local/state/codex-accounts-manager/sharing-relay`。可用 `MANAGER_GATEWAY_PORT` 和 `MANAGER_GATEWAY_SHARING_STATE_DIR` 覆盖。通过 Tailnet ACL 将共享端口开放给组内设备。已在运行完整 Gateway 的设备也可使用其 `/v1/sharing/*` 路由。
+
+在各设备的 VS Code 用户设置里填入同一个地址。
 
 ```json
 {
-  "codexAccounts.sharingRelayUrl": "https://your-relay.example.com"
+  "codexAccounts.sharingRelayUrl": "http://<relay-tailscale-host>:43120"
 }
 ```
 
@@ -34,13 +37,19 @@ MANAGER_GATEWAY_SHARING_STATE_DIR=<persistent-private-state-directory>
 CODEX_ACCOUNTS_SHARING_RELAY_BOOTSTRAP_TOKEN=<private-enrollment-token>
 ```
 
-注册成功后，Manager 会把本机独立的身份、密钥、mailbox token 和好友/租约状态保存到扩展宿主的私有 `sharing-local-state-v1.json`。不再把这些共享身份放在可能被多个 Remote-SSH 窗口复用的 VS Code 全局 SecretStorage/globalState 中。首次迁移会生成新的共享 ID，需要重新添加好友；不会读取或重发旧 OAuth token。
+注册成功后，Manager 会把本机独立的身份、密钥、mailbox token 和好友/租约状态保存到扩展宿主的私有 `sharing-local-state-v1.json`。如果从旧版 VS Code 全局存储迁移设备身份，Manager 会生成新的共享 ID，需要重新配对。
 
 Docker 必须为每个 Manager 实例使用独立且持久的扩展状态卷。不要把两个设备的 VS Code 扩展状态目录挂载到同一个卷；复制整个卷会复制共享身份，从而使两个设备显示相同 ID。
 
+### 迁移已有 Relay
+
+1. 暂停整组对旧入口的请求，等在途写入结束。复制旧 Relay 的 `sharing-relay-v1.json` 到新服务的 `MANAGER_GATEWAY_SHARING_STATE_DIR`，再启动新服务。该文件包含设备注册、好友、租约、凭据版本和待处理的用量消息。新服务的注册令牌可以重新设定，只供新的设备注册使用。
+2. 各设备直接在 VS Code 用户设置中改 `codexAccounts.sharingRelayUrl`，然后在 Manager 中立即同步。这个路径会沿用已有设备令牌。共享弹窗的地址设置会清除令牌并走重新注册。若启用了指向旧主机的 SSH fallback，切换前先停用该 fallback。
+3. 用新地址继续处理更新和归还。每组只由一份 Relay 状态接收写入。
+
 ## 好友端配置（Ubuntu / Windows）
 
-本节是给好友本人或负责部署的 AI/管理员使用的标准流程。好友端只需要安装核心 Manager VSIX；账号共享协议由 Manager 扩展实现，不需要额外安装 `manager-gateway`。`manager-gateway` 只需要部署在提供共享 Relay 的那台机器上。
+好友端安装核心 Manager VSIX 即可使用共享协议。有多个好友时，各自连接托管设备上的同一入口。
 
 ### 1. 先让好友设备能访问 Relay
 
@@ -197,9 +206,9 @@ Relay 为每个同步关系保留一个端到端加密的最新凭据快照和�
 
 | 部署 | Relay 进程 | 对外地址示例 | 必须持久化 |
 | --- | --- | --- | --- |
-| Linux 裸机 | `node src/cli.mjs` 或 systemd/用户服务 | `http://100.x.y.z:43120` 或 HTTPS | `MANAGER_GATEWAY_STATE_DIR`、扩展状态目录 |
+| Linux 裸机 | `manager-sharing-relay` 或 Gateway 用户服务 | `http://100.x.y.z:43120` 或 HTTPS | Relay 状态目录、各扩展状态目录 |
 | Docker | 同一个 `manager-gateway` Node 进程，发布 `43120:43118` | `http://<tailscale-name>:43120` | Gateway state volume、每个 Manager 的扩展状态卷 |
-| Windows/macOS | 同一个 Node 进程，由 Task Scheduler、launchd 或用户启动项托管 | HTTPS 或 Tailscale 可达地址 | Gateway state directory、扩展状态目录 |
+| Windows/macOS | `manager-sharing-relay` 或 Gateway，由 Task Scheduler、launchd 或启动项托管 | HTTPS 或 Tailscale 可达地址 | Relay 状态目录、各扩展状态目录 |
 
 Docker 只需要把容器内 Gateway 端口映射到宿主机，并让 Tailscale 运行在宿主机或同一容器网络命名空间；不要为 Docker 客户端另写共享协议：
 
