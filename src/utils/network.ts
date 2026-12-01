@@ -1,9 +1,10 @@
 import { NetworkError, ErrorCode } from "../core/errors";
-import { fetch as undiciFetch } from "undici";
+import { Agent, fetch as undiciFetch, type Dispatcher } from "undici";
 import { getActiveCodexProxySettings, getCodexProxyDispatcher } from "../infrastructure/config/proxyEnvironment";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15000;
 const DEFAULT_RETRY_DELAYS_MS = [300, 800, 1500] as const;
+const directDispatcher = new Agent();
 
 export interface RetryWithBackoffOptions<T> {
   delaysMs?: readonly number[];
@@ -15,7 +16,8 @@ export async function fetchWithTimeout(
   input: string | URL | globalThis.Request,
   init: RequestInit = {},
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
-  timeoutLabel = "Request"
+  timeoutLabel = "Request",
+  options: { bypassProxy?: boolean } = {}
 ): Promise<Response> {
   const controller = new AbortController();
   const callerSignal =
@@ -31,10 +33,11 @@ export async function fetchWithTimeout(
   }, timeoutMs);
 
   try {
-    const response = await fetchWithConfiguredProxy(input, {
+    const dispatcher = options.bypassProxy ? directDispatcher : getCodexProxyDispatcher();
+    const response = await fetchWithDispatcher(input, {
       ...init,
       signal: controller.signal
-    });
+    }, dispatcher);
     // Manager endpoints return finite JSON, text, or SSE bodies. Buffer the
     // body here so the deadline also covers a response that stalls after its
     // headers arrive; callers still receive a normal, single-use Response.
@@ -53,7 +56,8 @@ export async function fetchWithTimeout(
     return buffered;
   } catch (error) {
     if (timedOut) {
-      throw new NetworkError(formatTimeoutMessage(input, timeoutLabel, timeoutMs, phase), {
+      const route = options.bypassProxy ? "direct connection" : getProxyTimeoutContext(input);
+      throw new NetworkError(formatTimeoutMessage(input, timeoutLabel, timeoutMs, phase, route), {
         code: ErrorCode.NETWORK_ERROR,
         cause: error,
         context: {
@@ -61,7 +65,7 @@ export async function fetchWithTimeout(
           timeoutLabel,
           phase,
           requestUrl: getRequestUrl(input),
-          proxy: getProxyTimeoutContext(input)
+          proxy: route
         }
       });
     }
@@ -81,7 +85,14 @@ export async function fetchWithConfiguredProxy(
   input: string | URL | globalThis.Request,
   init: RequestInit = {}
 ): Promise<Response> {
-  const dispatcher = getCodexProxyDispatcher();
+  return fetchWithDispatcher(input, init, getCodexProxyDispatcher());
+}
+
+async function fetchWithDispatcher(
+  input: string | URL | globalThis.Request,
+  init: RequestInit,
+  dispatcher: Dispatcher | undefined
+): Promise<Response> {
   if (dispatcher) {
     return (await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
       ...init,
@@ -153,11 +164,11 @@ function formatTimeoutMessage(
   input: string | URL | globalThis.Request,
   timeoutLabel: string,
   timeoutMs: number,
-  phase: string
+  phase: string,
+  route: string | undefined
 ): string {
   const requestUrl = getRequestUrl(input);
   const target = requestUrl ? ` while contacting ${requestUrl}` : "";
-  const route = getProxyTimeoutContext(input);
   const routeHint = route
     ? ` Route: ${route}.`
     : " Check Tailscale connectivity, the Relay port, and the active proxy settings.";

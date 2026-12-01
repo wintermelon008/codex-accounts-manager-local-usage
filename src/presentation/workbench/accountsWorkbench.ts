@@ -100,7 +100,7 @@ import {
   type SeamlessUsageLimitMonitor
 } from "./schedulerRegistration";
 import { registerWakeupScheduler } from "./wakeupRegistration";
-import { AccountSharingService } from "../../sharing";
+import { DeviceSharingService } from "../../sharing";
 import { persistOAuthAccount } from "../../application/accounts/oauthImport";
 import { SessionHub, resolveSessionRegistryPath } from "../../sessions";
 import {
@@ -130,7 +130,7 @@ export class AccountsWorkbench {
   private readonly integrationHost: ManagerIntegrationHost;
   private readonly mailboxIntegration: MailboxIntegrationHandle;
   private readonly accountSharingSetting: vscode.Disposable;
-  private readonly accountSharing: AccountSharingService;
+  private readonly accountSharing: DeviceSharingService;
   /** Mailbox only needs to reread credentials for new or changed accounts. */
   private readonly managedAccountTokenCache = new Map<
     string,
@@ -157,7 +157,7 @@ export class AccountsWorkbench {
       getToken: () => process.env["CODEX_ACCOUNTS_MANAGER_CONTROL_TOKEN"]?.trim()
     });
     this.statusBar = new AccountsStatusBarProvider(context, this.repo);
-    this.accountSharing = new AccountSharingService(context, this.repo, () => {
+    this.accountSharing = new DeviceSharingService(context, this.repo, () => {
       void refreshQuotaSummaryPanel();
     }, {
       switchAway: async (accountId) => {

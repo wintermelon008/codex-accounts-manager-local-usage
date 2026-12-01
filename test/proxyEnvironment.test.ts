@@ -128,6 +128,21 @@ describe("Codex proxy environment", () => {
     }
   });
 
+  it("contacts a backup listener without using the configured Manager proxy", async () => {
+    const server = http.createServer((_request, response) => response.end("backup reached"));
+    await listen(server);
+    const { port } = server.address() as AddressInfo;
+    try {
+      configureCodexProxyEnvironment({ httpProxy: "http://127.0.0.1:1" });
+      const globalFetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Extension host proxied fetch"));
+      const response = await fetchWithTimeout(`http://127.0.0.1:${port}`, {}, 1_000, "Backup request", { bypassProxy: true });
+      expect(await response.text()).toBe("backup reached");
+      expect(globalFetch).not.toHaveBeenCalled();
+    } finally {
+      await close(server);
+    }
+  });
+
   it("times out while consuming a response body", async () => {
     const server = http.createServer((_request, response) => {
       response.writeHead(200, { "content-type": "text/plain" });

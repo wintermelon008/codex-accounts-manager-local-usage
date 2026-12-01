@@ -1,0 +1,497 @@
+import { once } from "node:events";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import * as vscode from "vscode";
+import { AccountsRepository, getPrivateStatePaths } from "../src/storage";
+import { NetworkError } from "../src/core/errors";
+import type { SharedCodexAccountJson, CodexTokens } from "../src/core/types";
+import { DeviceSharingService } from "../src/sharing/deviceSharingService";
+import * as peerSharing from "../src/sharing/peerSharing";
+import type { SharingServiceOptions } from "../src/sharing/accountSharingService";
+import { ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME, type AccountTokenUsageSnapshot } from "../src/services/localUsageAnalytics";
+import * as network from "../src/utils/network";
+import { createGatewayServer, listen } from "../integrations/manager-gateway/src/server.mjs";
+import { createSharingRelay } from "../integrations/manager-gateway/src/sharing-relay.mjs";
+
+vi.mock(import("../src/auth/tokenRefreshCoordinator"), async (original) => ({
+  ...await original(),
+  ensureFreshAccountTokens: vi.fn(async (_repo, _account, options) => options?.fallbackTokens)
+}));
+vi.mock("../src/application/accounts/quota", () => ({
+  refreshImportedAccountQuota: vi.fn(async () => ({}))
+}));
+vi.mock(import("../src/storage/aideckCodexStorage"), async (original) => ({
+  ...await original(),
+  listAideckCodexSharedAccounts: vi.fn(async () => []),
+  mirrorAideckCodexAccount: vi.fn(async () => undefined),
+  readAideckCodexTokens: vi.fn(async () => undefined)
+}));
+
+const directories: string[] = [];
+const devices: { service: DeviceSharingService; repo: AccountsRepository }[] = [];
+
+afterEach(async () => {
+  for (const { service, repo } of devices.splice(0)) {
+    await service.dispose();
+    repo.dispose();
+  }
+  await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true, maxRetries: 4 })));
+});
+
+async function createDevice(options: SharingServiceOptions = {}) {
+  const directory = await mkdtemp(path.join(tmpdir(), "manager-device-sharing-"));
+  directories.push(directory);
+  const context = {
+    globalStorageUri: { fsPath: directory },
+    globalState: { get: vi.fn(), update: vi.fn(async () => undefined) },
+    secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
+    authFile: { readAuthFile: vi.fn(async () => undefined), writeAuthFile: vi.fn(async () => undefined) }
+  } as unknown as vscode.ExtensionContext;
+  const repo = new AccountsRepository(context);
+  await repo.init();
+  let usage: AccountTokenUsageSnapshot = { status: "ready", isRefreshing: false, windowsByAccount: {}, calculatedAt: Date.now() };
+  const service = new DeviceSharingService(context, repo, vi.fn(), {
+    ...options,
+    usageAnalytics: { refreshAccountTokenUsage: async () => usage }
+  });
+  devices.push({ service, repo });
+  await service.initialize();
+  return {
+    service, repo, context, id: service.getDashboardView().userId,
+    async recordUsage(accountId: string, totalTokens: number) {
+      usage = {
+        ...usage, calculatedAt: Date.now(),
+        lifetimeByAccount: {
+          [accountId]: {
+            totalTokens, inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
+            byModel: [], windowCount: 1
+          }
+        }
+      };
+      await writeFile(path.join(directory, ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME), JSON.stringify({ schemaVersion: 4, snapshot: usage }));
+    }
+  };
+}
+
+type Device = Awaited<ReturnType<typeof createDevice>>;
+
+async function availableAddress(): Promise<string> {
+  const probe = createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const port = (probe.address() as { port: number }).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return `http://127.0.0.1:${port}`;
+}
+
+async function copyInvitation(host: Device): Promise<string> {
+  await host.service.copyDirectInvitation();
+  return vi.mocked(vscode.env.clipboard.writeText).mock.lastCall![0] as string;
+}
+
+async function pair(host: Device, follower: Device): Promise<void> {
+  const invitation = await copyInvitation(host);
+  await follower.service.joinDirect(invitation);
+  expect(vscode.window.showInformationMessage).toHaveBeenLastCalledWith("直连请求已送达，请在生成邀请的设备上接受");
+  const request = host.service.getDashboardView().pendingRequests.find((entry) => entry.fromUserId === follower.id);
+  expect(request).toBeDefined();
+  expect(host.service.getDashboardView().peers.some((peer) => peer.userId === follower.id && peer.direct)).toBe(false);
+  await host.service.acceptRequest(request!.id, true);
+  await expect.poll(async () => {
+    await follower.service.poll();
+    return follower.service.getDashboardView().peers.find((peer) => peer.userId === host.id);
+  }).toMatchObject({ direct: true, relationship: "trusted" });
+}
+
+function credentials(name: string, version = 1): CodexTokens {
+  const auth = { chatgpt_account_id: `fixture-${name}` };
+  const jwt = (payload: Record<string, unknown>) => `fixture.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.test`;
+  return {
+    idToken: jwt({ email: `${name}@example.invalid`, "https://api.openai.com/auth": auth }),
+    accessToken: jwt({ version, "https://api.openai.com/auth": auth }),
+    refreshToken: `fixture-refresh-${name}-${version}`,
+    accountId: auth.chatgpt_account_id
+  };
+}
+
+async function addAccount(owner: Device, name: string): Promise<string> {
+  const tokens = credentials(name);
+  const entry: SharedCodexAccountJson = {
+    email: `${name}@example.invalid`,
+    account_id: tokens.accountId,
+    tokens: { access_token: tokens.accessToken, id_token: tokens.idToken, refresh_token: tokens.refreshToken }
+  };
+  return (await owner.repo.importSharedAccountsForLocalInbox(entry))[0]!.id;
+}
+
+async function openRelay() {
+  const directory = await mkdtemp(path.join(tmpdir(), "manager-sharing-legacy-"));
+  directories.push(directory);
+  const bootstrapToken = "legacy-fixture-enrollment";
+  const sharingRelay = createSharingRelay({ stateDir: directory, bootstrapToken });
+  await sharingRelay.init();
+  const server = createGatewayServer({ config: { server: { host: "127.0.0.1" } }, sharingRelay });
+  const address = await listen(server, "127.0.0.1", 0);
+  return { server, bootstrapToken, url: `http://127.0.0.1:${address.port}` };
+}
+
+it("copies a first invitation using an inline address and receives a request from the clipboard", async () => {
+  const [host, guest] = await Promise.all([createDevice(), createDevice()]);
+  const address = await availableAddress();
+  await host.service.copyDirectInvitation(address);
+  expect(host.service.getDashboardView().directAddress).toBe(address);
+
+  const invitation = vi.mocked(vscode.env.clipboard.writeText).mock.lastCall![0];
+  expect(invitation).toMatch(/^manager-peer:/u);
+  vi.mocked(vscode.env.clipboard.readText).mockResolvedValueOnce(address);
+  await expect(guest.service.joinDirect()).rejects.toThrow("完整邀请");
+  expect(host.service.getDashboardView().pendingRequests).toEqual([]);
+
+  vi.mocked(vscode.env.clipboard.readText).mockResolvedValueOnce(invitation);
+  await guest.service.joinDirect();
+  expect(host.service.getDashboardView().pendingRequests).toEqual([
+    expect.objectContaining({ fromUserId: guest.id })
+  ]);
+  expect(vscode.window.showInformationMessage).toHaveBeenLastCalledWith("直连请求已送达，请在生成邀请的设备上接受");
+});
+
+it("uses the device's backup address after a real timeout during pairing and sync", async () => {
+  let primaryRequests = 0;
+  const stalled = createHttpServer((request) => {
+    primaryRequests++;
+    request.resume();
+  });
+  stalled.listen(0, "127.0.0.1");
+  await once(stalled, "listening");
+  const primary = `http://127.0.0.1:${(stalled.address() as { port: number }).port}`;
+  const backup = await availableAddress();
+  const getConfiguration = vi.mocked(vscode.workspace.getConfiguration);
+  const original = getConfiguration.getMockImplementation()!;
+  getConfiguration.mockImplementation((...args) => {
+    const configuration = original(...args);
+    return {
+      ...configuration,
+      get: (key: string, fallback?: unknown) => key === "sharingPeerBackupAddresses"
+        ? { [primary]: backup }
+        : configuration.get(key, fallback)
+    } as typeof configuration;
+  });
+  try {
+    const [host, guest] = await Promise.all([createDevice(), createDevice()]);
+    await host.service.configureDirect(backup);
+    const invite = await copyInvitation(host);
+    const prefix = "manager-peer:";
+    const invitation = JSON.parse(Buffer.from(invite.slice(prefix.length), "base64url").toString("utf8"));
+    const primaryInvite = prefix + Buffer.from(JSON.stringify({ ...invitation, url: primary })).toString("base64url");
+    await guest.service.joinDirect(primaryInvite);
+    expect(primaryRequests).toBe(1);
+    const pending = host.service.getDashboardView().pendingRequests;
+    expect(pending).toHaveLength(1);
+    await host.service.acceptRequest(pending[0]!.id, true);
+    await guest.service.poll();
+
+    const account = await addAccount(guest, "backup-sync");
+    await guest.service.startCredentialSyncWithPeer([account], host.id);
+    await host.service.poll();
+    expect(await host.repo.getAccount(account)).toMatchObject({ credentialSync: { role: "follower", transport: "direct" } });
+    expect(primaryRequests).toBe(1);
+  } finally {
+    getConfiguration.mockImplementation(original);
+    await new Promise<void>((resolve) => { stalled.close(() => resolve()); stalled.closeAllConnections(); });
+  }
+}, 15_000);
+
+it("reports a legacy Relay failure separately from a working direct link", async () => {
+  const relay = await openRelay();
+  const send = network.fetchWithTimeout;
+  const request = vi.spyOn(network, "fetchWithTimeout").mockImplementation((url, ...args) => (
+    String(url).startsWith(`${relay.url}/`)
+      ? Promise.reject(new Error("legacy route is unavailable"))
+      : send(url, ...args)
+  ));
+  try {
+    const host = await createDevice();
+    const guest = await createDevice({ relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken });
+    await host.service.configureDirect(await availableAddress());
+    await pair(host, guest);
+    await guest.service.poll();
+
+    const view = guest.service.getDashboardView();
+    expect(view.lastSyncError).toBeUndefined();
+    expect(view.legacySyncError).toBe("legacy route is unavailable");
+    expect(view.peers).toContainEqual(expect.objectContaining({
+      userId: host.id, direct: true, lastSyncAt: expect.any(Number)
+    }));
+  } finally {
+    request.mockRestore();
+    await new Promise<void>((resolve) => relay.server.close(() => resolve()));
+  }
+});
+
+it("keeps the last real exchange time and state file when the listening peer polls an empty inbox", async () => {
+  let now = Date.now();
+  const [host, guest] = await Promise.all([createDevice({ now: () => now }), createDevice()]);
+  await host.service.configureDirect(await availableAddress());
+  await pair(host, guest);
+  await host.service.poll();
+  const syncedAt = host.service.getDashboardView().lastSyncAt;
+  expect(syncedAt).toEqual(expect.any(Number));
+  const peerDirectory = path.join(getPrivateStatePaths(host.context).root, "sharing-peers", host.id, guest.id, "local");
+  const { sharingState } = getPrivateStatePaths(undefined, { CODEX_ACCOUNTS_PRIVATE_DIR: peerDirectory });
+  const before = await stat(sharingState);
+
+  now += 10_000;
+  await host.service.poll();
+
+  expect((await stat(sharingState)).ino).toBe(before.ino);
+  expect(host.service.getDashboardView().lastSyncAt).toBe(syncedAt);
+});
+
+it("exchanges credentials and independent usage on three pairs while a third device is offline", async () => {
+  const [a, b, c] = await Promise.all([createDevice(), createDevice(), createDevice()]);
+  await a.service.configureDirect(await availableAddress());
+  await b.service.configureDirect(await availableAddress());
+  await pair(a, b);
+  await pair(a, c);
+  await pair(b, c);
+
+  const accountA = await addAccount(a, "direct-a");
+  const accountB = await addAccount(b, "direct-b");
+  await a.service.startCredentialSyncWithPeer([accountA], b.id);
+  await a.service.startCredentialSyncWithPeer([accountA], c.id);
+  await b.service.startCredentialSyncWithPeer([accountB], a.id);
+  await b.service.startCredentialSyncWithPeer([accountB], c.id);
+  await Promise.all([a.service.poll(), b.service.poll(), c.service.poll()]);
+  expect(await a.repo.getAccount(accountB)).toMatchObject({ credentialSync: { role: "follower", transport: "direct" } });
+  expect(await b.repo.getAccount(accountA)).toMatchObject({ credentialSync: { role: "follower", transport: "direct" } });
+  expect(await c.repo.getTokens(accountA)).toMatchObject({ refreshToken: undefined });
+  expect(await c.repo.getTokens(accountB)).toMatchObject({ refreshToken: undefined });
+
+  await Promise.all([b.recordUsage(accountA, 21), c.recordUsage(accountA, 34)]);
+  await expect.poll(async () => {
+    await Promise.all([b.service.poll(), c.service.poll()]);
+    await a.service.poll();
+    return (a.service.getDashboardView().accountUsageSources ?? [])
+      .filter((source) => source.accountId === accountA)
+      .map((source) => source.lifetimeTokenUsage?.totalTokens).sort((left, right) => (left ?? 0) - (right ?? 0));
+  }).toEqual([21, 34]);
+  await a.service.refreshRemoteAccountUsage(accountA);
+  await expect.poll(async () => {
+    await Promise.all([b.service.poll(), c.service.poll()]);
+    await a.service.poll();
+    return (a.service.getDashboardView().accountUsageSources ?? [])
+      .filter((source) => source.accountId === accountA && source.refreshStatus === "updated")
+      .map((source) => source.lifetimeTokenUsage?.totalTokens).sort((left, right) => (left ?? 0) - (right ?? 0));
+  }).toEqual([21, 34]);
+
+  const send = network.fetchWithTimeout;
+  const failedRoute = `${a.service.getDashboardView().directAddress}/v1/sharing/exchange`;
+  const failure = vi.spyOn(network, "fetchWithTimeout").mockImplementation((url, init, ...args) => {
+    if (String(url) === failedRoute && JSON.parse(String(init?.body)).profile.userId === b.id) {
+      return Promise.reject(new NetworkError("A–B route is unavailable"));
+    }
+    return send(url, init, ...args);
+  });
+  const lastABSync = b.service.getDashboardView().peers.find((peer) => peer.userId === a.id)?.lastSyncAt;
+  try {
+    await Promise.all([
+      a.repo.updateTokens(accountA, credentials("direct-a", 2)),
+      b.repo.updateTokens(accountB, credentials("direct-b", 2))
+    ]);
+    await Promise.all([a.service.poll(), b.service.poll()]);
+    await c.service.poll();
+    expect(await c.repo.getTokens(accountA)).toMatchObject({ accessToken: credentials("direct-a", 2).accessToken });
+    expect(await c.repo.getTokens(accountB)).toMatchObject({ accessToken: credentials("direct-b", 2).accessToken });
+    expect(b.service.getDashboardView().lastSyncError).toBeUndefined();
+    expect(b.service.getDashboardView().peers).toContainEqual(expect.objectContaining({
+      userId: a.id, lastSyncAt: lastABSync, lastSyncError: "A–B route is unavailable"
+    }));
+  } finally {
+    failure.mockRestore();
+  }
+
+  await a.service.dispose();
+  await b.repo.updateTokens(accountB, credentials("direct-b", 3));
+  await b.service.poll();
+  await c.service.poll();
+  expect((await c.repo.getTokens(accountB))?.accessToken).toBe(credentials("direct-b", 3).accessToken);
+
+  const loan = await addAccount(b, "direct-loan");
+  await b.service.shareAccountsWithPeer([loan], c.id, Date.now() + 300_000);
+  await c.service.poll();
+  expect(await c.repo.getAccount(loan)).toMatchObject({ sharing: { state: "received", transport: "direct" } });
+  await b.service.poll();
+  await b.service.dispose();
+  await expect(c.service.returnAccount(loan)).rejects.toThrow();
+  expect((await c.repo.getAccount(loan))?.sharing?.state).toBe("return_pending");
+
+  const restarted = new DeviceSharingService(b.context, b.repo, vi.fn());
+  devices.push({ service: restarted, repo: b.repo });
+  await restarted.initialize();
+  await restarted.poll();
+  expect(restarted.getDashboardView().userId).toBe(b.id);
+  await c.service.poll();
+  await restarted.poll();
+  await c.service.poll();
+  expect(await c.repo.getAccount(loan)).toBeUndefined();
+  expect((await b.repo.getAccount(loan))?.sharing).toBeUndefined();
+}, 25_000);
+
+it("moves a confirmed existing relationship to direct sharing using the same identity and version", async () => {
+  const relay = await openRelay();
+  let relayUrl = relay.url;
+  const options = { relayUrl: () => relayUrl, bootstrapToken: () => relay.bootstrapToken };
+  try {
+    const [a, b] = await Promise.all([createDevice(options), createDevice(options)]);
+    await Promise.all([a.service.poll(), b.service.poll()]);
+    await a.service.addPeerById(b.id);
+    await b.service.poll();
+    const legacyRequest = b.service.getDashboardView().pendingRequests[0]!;
+    await b.service.acceptRequest(legacyRequest.id, true);
+    await a.service.poll();
+    await a.service.setPeerNote(b.id, "legacy nickname");
+    const accountId = await addAccount(a, "migrated-primary");
+    await a.service.startCredentialSyncWithPeer([accountId], b.id);
+    await b.service.poll();
+    expect(await b.repo.getTokens(accountId)).toBeDefined();
+
+    await a.service.configureDirect(await availableAddress());
+    await pair(a, b);
+    expect(a.service.getDashboardView().peers.find((peer) => peer.userId === b.id)?.note).toBe("legacy nickname");
+    await a.service.setPeerNote(b.id, " ");
+    expect(a.service.getDashboardView().peers.find((peer) => peer.userId === b.id)?.note).toBe("");
+    const sync = a.service.getDashboardView().credentialSyncs![0]!;
+    await a.service.migrateSync(sync.syncId);
+    await b.service.poll();
+    expect(a.service.getDashboardView().credentialSyncs).toEqual([
+      expect.objectContaining({ syncId: sync.syncId, version: 1, transport: "direct" })
+    ]);
+    expect(b.service.getDashboardView().credentialSyncs).toEqual([
+      expect.objectContaining({ syncId: sync.syncId, version: 1, transport: "direct" })
+    ]);
+    expect((await b.repo.getAccount(accountId))?.credentialSync?.transport).toBe("direct");
+
+    relayUrl = "";
+    await a.repo.updateTokens(accountId, credentials("migrated-primary", 2));
+    await a.service.poll();
+    await b.service.poll();
+    expect((await b.repo.getTokens(accountId))?.accessToken).toBe(credentials("migrated-primary", 2).accessToken);
+    await a.service.stopCredentialSyncForAccount(accountId, sync.syncId);
+    await b.service.poll();
+    expect(await b.repo.getAccount(accountId)).toBeUndefined();
+  } finally {
+    await new Promise<void>((resolve) => { relay.server.close(() => resolve()); relay.server.closeAllConnections(); });
+  }
+}, 15_000);
+
+it("migrates a legacy pair and both directions of renewal from one device without manual invitations", async () => {
+  const relay = await openRelay();
+  let relayUrl = relay.url;
+  const options = { relayUrl: () => relayUrl, bootstrapToken: () => relay.bootstrapToken };
+  const address = await availableAddress();
+  const detectAddress = vi.spyOn(peerSharing, "defaultPeerListenUrl").mockReturnValue(address);
+  const send = network.fetchWithTimeout;
+  let directUnavailable = true;
+  let relaySendUnavailable = true;
+  const request = vi.spyOn(network, "fetchWithTimeout").mockImplementation((url, init, ...args) => {
+    if (relaySendUnavailable && url === `${relay.url}/v1/sharing/transfers` && init?.method === "POST") {
+      return Promise.reject(new NetworkError("The old relay cannot accept the migration request yet"));
+    }
+    if (directUnavailable && String(url).startsWith(`${address}/`)) {
+      return Promise.reject(new NetworkError("Direct test route is temporarily unreachable"));
+    }
+    return send(url, init, ...args);
+  });
+  try {
+    const [a, b] = await Promise.all([createDevice(options), createDevice(options)]);
+    await Promise.all([a.service.poll(), b.service.poll()]);
+    await a.service.addPeerById(b.id);
+    await b.service.poll();
+    await b.service.acceptRequest(b.service.getDashboardView().pendingRequests[0]!.id, true);
+    await a.service.poll();
+
+    const accountA = await addAccount(a, "automatic-a");
+    const accountB = await addAccount(b, "automatic-b");
+    await a.service.startCredentialSyncWithPeer([accountA], b.id);
+    await b.service.startCredentialSyncWithPeer([accountB], a.id);
+    await expect.poll(async () => {
+      await Promise.all([a.service.poll(), b.service.poll()]);
+      return [a, b].map((device) => device.service.getDashboardView().credentialSyncs!
+        .filter((sync) => sync.state === "active").length);
+    }, { timeout: 4_000 }).toEqual([2, 2]);
+    const ids = a.service.getDashboardView().credentialSyncs!.map((sync) => sync.syncId).sort();
+    expect(ids).toHaveLength(2);
+
+    const clipboardWrites = vi.mocked(vscode.env.clipboard.writeText).mock.calls.length;
+    await a.service.migrateLegacySharing();
+    expect(a.service.getDashboardView().pendingLegacyMigrations).toBe(1);
+    relaySendUnavailable = false;
+    await a.service.poll();
+    await b.service.poll();
+    detectAddress.mockReturnValue(undefined);
+    await a.service.poll();
+    expect(a.service.getDashboardView().pendingLegacyMigrations).toBe(1);
+    expect(a.service.getDashboardView().credentialSyncs!.every((sync) => !sync.transport)).toBe(true);
+
+    directUnavailable = false;
+    await expect.poll(async () => {
+      await a.service.poll();
+      await b.service.poll();
+      return [a, b].map((device) => device.service.getDashboardView().credentialSyncs!
+        .filter((sync) => sync.transport === "direct").map((sync) => sync.syncId).sort());
+    }, { timeout: 4_000 }).toEqual([ids, ids]);
+    for (const device of [a, b]) {
+      expect(device.service.getDashboardView().pendingRequests).toEqual([]);
+      expect(device.service.getDashboardView().peers.filter((peer) => peer.direct)).toHaveLength(1);
+    }
+    expect(vscode.env.clipboard.writeText).toHaveBeenCalledTimes(clipboardWrites);
+
+    relayUrl = "";
+    await a.repo.updateTokens(accountA, credentials("automatic-a", 2));
+    await a.service.poll();
+    await b.service.poll();
+    expect((await b.repo.getTokens(accountA))?.accessToken).toBe(credentials("automatic-a", 2).accessToken);
+  } finally {
+    detectAddress.mockRestore();
+    request.mockRestore();
+    await new Promise<void>((resolve) => { relay.server.close(() => resolve()); relay.server.closeAllConnections(); });
+  }
+}, 20_000);
+
+it("tries the opposite device as listener when the offered direct address is unreachable", async () => {
+  const relay = await openRelay();
+  const options = { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken };
+  const unreachable = await availableAddress();
+  const send = network.fetchWithTimeout;
+  const request = vi.spyOn(network, "fetchWithTimeout").mockImplementation((url, ...args) => (
+    String(url).startsWith(`${unreachable}/`)
+      ? Promise.reject(new NetworkError("Offered route is unreachable"))
+      : send(url, ...args)
+  ));
+  try {
+    const [a, b] = await Promise.all([createDevice(options), createDevice(options)]);
+    await Promise.all([a.service.poll(), b.service.poll()]);
+    await a.service.addPeerById(b.id);
+    await b.service.poll();
+    await b.service.acceptRequest(b.service.getDashboardView().pendingRequests[0]!.id, true);
+    await a.service.poll();
+    await a.service.configureDirect(await availableAddress());
+    await b.service.configureDirect(unreachable);
+
+    await a.service.migrateLegacySharing();
+    await expect.poll(async () => {
+      await b.service.poll();
+      await a.service.poll();
+      return [a, b].map((device) => device.service.getDashboardView().peers.some((peer) => peer.direct));
+    }, { timeout: 4_000 }).toEqual([true, true]);
+    expect(a.service.getDashboardView().pendingRequests).toEqual([]);
+    expect(b.service.getDashboardView().pendingRequests).toEqual([]);
+  } finally {
+    request.mockRestore();
+    await new Promise<void>((resolve) => { relay.server.close(() => resolve()); relay.server.closeAllConnections(); });
+  }
+}, 15_000);

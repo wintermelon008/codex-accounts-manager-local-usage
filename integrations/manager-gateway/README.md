@@ -72,9 +72,9 @@ FEISHU_GATEWAY_URL=http://127.0.0.1:43118
 
 如果监听地址不是回环地址，必须配置 `MANAGER_GATEWAY_TOKEN`。Gateway 调用 Manager 时需要 `MANAGER_CONTROL_TOKEN`；Manager extension 使用同一个控制面令牌。真实令牌只放在目标设备的私有环境文件，不提交到仓库。
 
-账号共享的客户端协议与 Gateway 的部署方式无关：Linux 裸机、Docker、Windows 和 macOS 都运行同一个 `src/cli.mjs`，客户端只配置 Relay 的 HTTP(S) URL。Docker 需要将容器内端口发布到宿主机的 Tailscale 可达端口，并为 `MANAGER_GATEWAY_STATE_DIR` 挂载持久卷；多个设备或实例不得共用该卷。裸机上的 systemd、macOS 的 launchd、Windows 的 Task Scheduler 只是进程托管适配，不应改变 `/v1/sharing/*` 的行为。
+同一个 Node 包提供独立命令 `manager-sharing-relay`，从源码可执行 `npm run start:sharing`。这个进程只提供健康检查和 `/v1/sharing/*`，包括配对、凭据续期、借出归还、自动用量上报以及手动刷新用量。好友组共用一个入口，各设备分别认证。独立 Relay 使用共享注册令牌和设备令牌，适合绑定 Tailscale 地址。
 
-仓库提供 `integrations/manager-gateway/Dockerfile`，可直接作为 Relay 容器镜像基础。跨网络部署示例、Tailscale 端口映射和扩展宿主身份文件要求见 [`docs/ACCOUNT_SHARING.md`](../../docs/ACCOUNT_SHARING.md)。
+完整 Gateway 可以继续提供同一共享 API。Docker 部署应将监听端口发布到宿主机的 Tailscale 可达地址，给状态目录挂载持久卷，每个实例使用独立状态目录。独立启动、跨网络设置和旧 Relay 迁移见 [Manager 账号共享](../../docs/ACCOUNT_SHARING.md)。
 
 Feishu Helper 配置 `FEISHU_GATEWAY_URL=http://127.0.0.1:43118` 后，普通管理员私聊会通过本 Gateway 创建或继续 AI session，并与 Workbench session 共用 token ledger。Gateway 启动 Codex exec 时会注入 `WORKBENCH_DATA_URL` 和可选的 `WORKBENCH_DATA_TOKEN`，并把 Workbench HTTP API 约定加入 Codex 指令；因此飞书自然语言任务与 Workbench 网页端 AI 使用同一数据服务边界。Feishu 侧没有 Manager control 接口时，`账号`、`状态`、`健康`、`用量` 仍可按可用接口降级，其中 token 用量优先来自 Gateway；刷新额度、导入状态等 Manager 专属操作会明确提示未接入。
 

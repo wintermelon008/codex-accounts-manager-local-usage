@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as vscode from "vscode";
 
 const { fetchWithTimeoutMock } = vi.hoisted(() => ({
   fetchWithTimeoutMock: vi.fn()
@@ -35,6 +36,77 @@ afterEach(async () => {
 });
 
 describe("AccountSharingService local identity state", () => {
+  it("keeps the existing registration when the VS Code setting switches to a migrated Relay", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "codex-sharing-migration-"));
+    directories.push(directory);
+    const stateName = "sharing-relay-v1.json";
+    const oldState = path.join(directory, "gateway");
+    const newState = path.join(directory, "standalone");
+    const servers: Array<ReturnType<typeof createGatewayServer>> = [];
+    const start = async (stateDir: string, bootstrapToken: string, sharingOnly: boolean) => {
+      const sharingRelay = createSharingRelay({ stateDir, bootstrapToken });
+      await sharingRelay.init();
+      const server = createGatewayServer({
+        config: { server: { host: "127.0.0.1" } },
+        sharingRelay,
+        sharingOnly
+      });
+      const address = await listen(server, "127.0.0.1", 0);
+      servers.push(server);
+      return `http://127.0.0.1:${address.port}`;
+    };
+
+    let now = 1000;
+    let bootstrapToken = "old-test-enrollment";
+    let relayUrl = await start(oldState, bootstrapToken, false);
+    const getConfiguration = vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      get: (name: string, fallback: unknown) => name === "sharingRelayUrl" ? relayUrl : fallback
+    } as vscode.WorkspaceConfiguration);
+    const service = new AccountSharingService({
+      globalStorageUri: { fsPath: path.join(directory, "device") },
+      globalState: { get: vi.fn(), update: vi.fn() },
+      secrets: { delete: vi.fn() }
+    } as never, {
+      listAccounts: vi.fn(async () => []),
+      onDidChangeAccounts: vi.fn(() => ({ dispose: vi.fn() }))
+    } as never, vi.fn(), { now: () => now, bootstrapToken: () => bootstrapToken });
+
+    try {
+      fetchWithTimeoutMock.mockImplementation((input: string | URL, init: RequestInit) => fetch(input, init));
+      await service.initialize();
+      await service.poll();
+      const userId = service.getProfile().userId;
+      expect(service.getDashboardView().lastSyncError).toBeUndefined();
+      expect(fetchWithTimeoutMock.mock.calls.some(([url]) => String(url).endsWith("/register"))).toBe(true);
+
+      const original = servers.shift()!;
+      await new Promise<void>((resolve) => {
+        original.close(() => resolve());
+        original.closeAllConnections();
+      });
+      await mkdir(newState);
+      await copyFile(path.join(oldState, stateName), path.join(newState, stateName));
+      relayUrl = await start(newState, "new-test-enrollment", true);
+      bootstrapToken = "";
+      now += 6 * 60_000;
+      fetchWithTimeoutMock.mockClear();
+      await service.poll();
+
+      expect(service.getDashboardView()).toMatchObject({ userId, lastSyncAt: now, lastSyncError: undefined });
+      const destinations = fetchWithTimeoutMock.mock.calls.map(([url]) => String(url));
+      expect(destinations).toContain(`${relayUrl}/v1/sharing/me`);
+      expect(destinations).toContain(`${relayUrl}/v1/sharing/credential-syncs/inbox`);
+      expect(destinations.every((url) => url.startsWith(relayUrl + "/") && !url.endsWith("/register"))).toBe(true);
+    } finally {
+      service.dispose();
+      getConfiguration.mockRestore();
+      await Promise.all(servers.map((server) => new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      })));
+    }
+  });
+
   it("isolates identities per extension host and recovers expired owner metadata", async () => {
     const firstDirectory = await mkdtemp(path.join(tmpdir(), "codex-sharing-host-a-"));
     const secondDirectory = await mkdtemp(path.join(tmpdir(), "codex-sharing-host-b-"));
@@ -364,9 +436,9 @@ describe("AccountSharingService follower usage refresh", () => {
 
     const relay = createSharingRelay({ stateDir: path.join(directory, "relay"), bootstrapToken: "test-enroll", now: () => now });
     const server = createGatewayServer({
-      sessions: { maxSessions: 1 },
       config: { server: { host: "127.0.0.1", port: 0, corsOrigin: "*" } },
-      sharingRelay: relay
+      sharingRelay: relay,
+      sharingOnly: true
     });
     const address = await listen(server, "127.0.0.1", 0);
     const devices: AccountSharingService[] = [];

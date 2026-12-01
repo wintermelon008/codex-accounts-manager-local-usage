@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import type { ExtensionSettingsStore } from "../../infrastructure/config/extensionSettings";
+import { escapeHtmlAttr } from "../../utils/ui";
 
 export function renderDashboardShell(
   context: vscode.ExtensionContext,
@@ -7,6 +8,8 @@ export function renderDashboardShell(
   settingsStore: Pick<ExtensionSettingsStore, "resolveLanguage">
 ): string {
   const assetVersion = String(Date.now());
+  const { version } = context.extension.packageJSON as { version?: unknown };
+  const extensionVersion = typeof version === "string" ? escapeHtmlAttr(version) : "";
   const sharedStyles = webview.asWebviewUri(
     vscode.Uri.joinPath(context.extensionUri, "media", "webview", "shared.css").with({ query: assetVersion })
   );
@@ -30,7 +33,7 @@ export function renderDashboardShell(
   <link rel="stylesheet" href="${pageStyles.toString()}" />
 </head>
 <body>
-  <div id="app"></div>
+  <div id="app" data-extension-version="${extensionVersion}"></div>
   <script src="${script.toString()}"></script>
 </body>
 </html>`;

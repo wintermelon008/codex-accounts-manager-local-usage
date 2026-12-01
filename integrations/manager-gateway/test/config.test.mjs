@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isLoopbackHost, loadConfig } from "../src/config.mjs";
+import { isLoopbackHost, loadConfig, loadSharingConfig } from "../src/config.mjs";
 
 describe("manager gateway config", () => {
   it("uses a loopback default and accepts provider configuration", () => {
@@ -61,5 +61,28 @@ describe("manager gateway config", () => {
       () => loadConfig({ MANAGER_GATEWAY_PORT: "0" }),
       /MANAGER_GATEWAY_PORT must be an integer from 1 to 65535/
     );
+  });
+});
+
+describe("standalone sharing Relay config", () => {
+  it("uses an independent state directory and a loopback listener by default", () => {
+    const env = { MANAGER_GATEWAY_SHARING_BOOTSTRAP_TOKEN: "test-enrollment" };
+    const config = loadSharingConfig(env);
+    assert.equal(config.server.host, "127.0.0.1");
+    assert.equal(config.server.port, 43120);
+    assert.notEqual(config.sharing.stateDir, loadConfig(env).sharing.stateDir);
+    assert.throws(() => loadSharingConfig({}), /MANAGER_GATEWAY_SHARING_BOOTSTRAP_TOKEN is required/);
+  });
+
+  it("uses the configured address and state directory with sharing authentication alone", () => {
+    const config = loadSharingConfig({
+      MANAGER_GATEWAY_HOST: "100.64.0.1",
+      MANAGER_GATEWAY_PORT: "43122",
+      MANAGER_GATEWAY_SHARING_BOOTSTRAP_TOKEN: "test-enrollment",
+      MANAGER_GATEWAY_SHARING_STATE_DIR: "test-sharing-state"
+    });
+    assert.equal(config.server.host, "100.64.0.1");
+    assert.equal(config.server.port, 43122);
+    assert.deepEqual(config.sharing, { bootstrapToken: "test-enrollment", stateDir: "test-sharing-state" });
   });
 });

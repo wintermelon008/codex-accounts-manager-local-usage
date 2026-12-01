@@ -29,7 +29,7 @@ import { startQuotaCountdownForAccount } from "../../application/accounts/quotaC
 import { buildCodexImportFile } from "../../codex/authFile";
 import type { HotSwitchRuntimeRepairResult } from "../../codex";
 import { clearStaleCodexSessionLocks } from "../../sessions";
-import type { AccountSharingService } from "../../sharing";
+import type { DeviceSharingService } from "../../sharing";
 import {
   getDashboardProxyAddress,
   getDashboardProxyAddresses,
@@ -51,7 +51,7 @@ export type DashboardActionContext = {
   oauth: DashboardOAuthCoordinator;
   announcements: AnnouncementService;
   getAnnouncementOptions: () => AnnouncementOptions;
-  accountSharing?: AccountSharingService;
+  accountSharing?: DeviceSharingService;
   requestQuotaCountdownAfterManualReset?: (accountId: string) => void;
 };
 
@@ -77,6 +77,9 @@ export async function executeDashboardActionMessage(
     status = "failed";
     errorMessage = toFailureMessage(error);
     console.error(`[codexAccounts] dashboard action failed: ${message.action}: ${errorMessage}`);
+    if (message.action === "manageSharing") {
+      void vscode.window.showErrorMessage(errorMessage);
+    }
   }
 
   return {
@@ -233,6 +236,27 @@ async function runDashboardAction(
           } else {
             await ctx.accountSharing.configureRelay();
           }
+          break;
+        case "configureDirect":
+          if (!payload.url?.trim()) {
+            throw new Error("请填写本机监听地址");
+          }
+          await ctx.accountSharing.configureDirect(payload.url);
+          break;
+        case "copyDirectInvitation":
+          await ctx.accountSharing.copyDirectInvitation(payload.url);
+          break;
+        case "joinDirect":
+          await ctx.accountSharing.joinDirect(payload.text);
+          break;
+        case "migrateLegacySharing":
+          await ctx.accountSharing.migrateLegacySharing();
+          break;
+        case "migrateSync":
+          if (!payload.sharingSyncId) {
+            throw new Error("请选择要迁移的续期关系");
+          }
+          await ctx.accountSharing.migrateSync(payload.sharingSyncId);
           break;
         case "sync":
           await ctx.accountSharing.poll();

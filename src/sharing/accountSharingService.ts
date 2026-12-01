@@ -34,11 +34,13 @@ import {
   generateSharingKeyMaterial,
   type SharingKeyMaterial
 } from "./crypto";
+import { normalizePeerNote } from "./peerNote";
 import {
   SHARING_PACKAGE_SCHEMA,
   SHARING_RETURN_PACKAGE_SCHEMA,
   CREDENTIAL_SYNC_PACKAGE_SCHEMA,
   ACCOUNT_USAGE_PACKAGE_SCHEMA,
+  DIRECT_MIGRATION_SCHEMA,
   sharingInfoForLease,
   type AccountUsagePackage,
   type AccountUsageReadRequest,
@@ -47,6 +49,7 @@ import {
   type CredentialSyncPendingUpdate,
   type CredentialSyncRecord,
   type CredentialSyncRelayRecord,
+  type DirectMigrationMessage,
   type SharingLease,
   type SharingPackage,
   type SharingReturnPackage,
@@ -70,8 +73,9 @@ const SHARING_KEYS_SECRET = "codexAccounts.accountSharing.keys.v1";
 const SHARING_RELAY_TOKEN_SECRET = "codexAccounts.accountSharing.relayToken.v1";
 const SHARING_ENABLED_KEY = "codexAccounts.accountSharing.enabled.v1";
 const SHARING_LOCAL_STATE_VERSION = 1;
-const SHARING_POLL_INTERVAL_MS = 10_000;
+export const SHARING_POLL_INTERVAL_MS = 10_000;
 const SHARING_HANDSHAKE_TIMEOUT_MS = 60_000;
+const DIRECT_MIGRATION_MESSAGE_LIFETIME_MS = 30 * 60_000;
 const MAX_PROCESSED_TRANSFERS = 512;
 const MAX_SHARED_ACCOUNTS = 50;
 const DEFAULT_DISPLAY_NAME = "Manager User";
@@ -90,13 +94,25 @@ const CREDENTIAL_SYNC_RETRY_MAX_MS = 5 * 60 * 1_000;
 
 type SwitchAway = (accountId: string) => Promise<boolean>;
 
-type SharingServiceOptions = {
+export type SharingServiceOptions = {
   now?: () => number;
   relayUrl?: () => string;
   bootstrapToken?: () => string | undefined;
   switchAway?: SwitchAway;
   relaySshFallback?: RelaySshFallbackTransport;
   usageAnalytics?: Pick<LocalUsageAnalyticsService, "refreshAccountTokenUsage">;
+  findOtherSync?: (accountId: string) => CredentialSyncRecord | undefined;
+  serializeImports?: <T>(operation: () => Promise<T>) => Promise<T>;
+  receiveDirectMigration?: (peer: SharingPublicProfile, message: DirectMigrationMessage) => Promise<void>;
+  direct?: {
+    directory: string;
+    keys: SharingKeyMaterial;
+    peer: SharingPublicProfile;
+    poll: () => Promise<void>;
+    lastExchangeAt: () => number | undefined;
+    request: <T>(route: string, init?: RequestInit) => Promise<T>;
+    adoptFollower: (sync: CredentialSyncRelayRecord) => Promise<CredentialSyncRecord | undefined>;
+  };
 };
 
 type AccountUsageRefreshResult = {
@@ -110,6 +126,7 @@ type SharingLocalStateFile = {
   keys: SharingKeyMaterial;
   relayToken?: string;
   state?: Partial<SharingState>;
+  migratedSyncIds?: string[];
 };
 
 export class AccountSharingService implements vscode.Disposable {
@@ -141,6 +158,8 @@ export class AccountSharingService implements vscode.Disposable {
   private readonly returnConfirmationTimers = new Map<string, NodeJS.Timeout>();
   private readonly returnConfirmationAttempts = new Map<string, number>();
   private relaySshFallback: RelaySshFallbackTransport | undefined;
+  private readonly migratedSyncIds = new Set<string>();
+  private stateWrite: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -162,10 +181,14 @@ export class AccountSharingService implements vscode.Disposable {
     if (this.initialized) {
       return;
     }
-    const legacyState = this.context.globalState.get<Partial<SharingState>>(SHARING_STATE_KEY);
+    const direct = this.options.direct;
+    const legacyState = direct ? undefined : this.context.globalState.get<Partial<SharingState>>(SHARING_STATE_KEY);
     this.enabled = this.context.globalState.get<boolean>(SHARING_ENABLED_KEY, true) !== false;
     const localState = await this.loadLocalState(legacyState?.profile?.displayName);
-    this.keys = localState.keys;
+    this.keys = direct?.keys ?? localState.keys;
+    for (const syncId of localState.migratedSyncIds ?? []) {
+      this.migratedSyncIds.add(syncId);
+    }
     const userId = deriveSharingUserId(this.keys.identityPublicKey);
     const saved =
       localState.state?.profile?.identityPublicKey === this.keys.identityPublicKey
@@ -176,6 +199,9 @@ export class AccountSharingService implements vscode.Disposable {
       identityPublicKey: this.keys.identityPublicKey,
       encryptionPublicKey: this.keys.encryptionPublicKey
     });
+    if (direct) {
+      this.upsertTrustedPeer(direct.peer);
+    }
     if (!this.enabled && this.state.leases.some((lease) => isActiveSharingLease(lease))) {
       // Never leave an active lease without the poll/return machinery needed
       // to complete it. Older builds had no feature toggle, so restore the
@@ -184,10 +210,12 @@ export class AccountSharingService implements vscode.Disposable {
       void this.context.globalState.update(SHARING_ENABLED_KEY, true);
     }
     this.relayToken = localState.relayToken?.trim() || undefined;
-    this.relaySshFallback ??= await this.createRelaySshFallback();
-    this.accountUsageState = await readAccountUsageState(getPrivateStatePaths(this.context).root);
+    if (!direct) {
+      this.relaySshFallback ??= await this.createRelaySshFallback();
+    }
+    this.accountUsageState = await readAccountUsageState(this.sharingStatePaths().root);
     this.initialized = true;
-    this.accountChangeSubscription = this.repo.onDidChangeAccounts((accountIds) => {
+    this.accountChangeSubscription = direct ? undefined : this.repo.onDidChangeAccounts((accountIds) => {
       if (
         !accountIds ||
         accountIds.some(
@@ -227,7 +255,7 @@ export class AccountSharingService implements vscode.Disposable {
     }
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.disposed = true;
     this.stop();
     this.accountChangeSubscription?.dispose();
@@ -238,10 +266,21 @@ export class AccountSharingService implements vscode.Disposable {
     this.returnConfirmationTimers.clear();
     this.returnConfirmationAttempts.clear();
     this.relaySshFallback?.dispose();
+    await this.pollInFlight;
+    await Promise.allSettled([
+      this.stateWrite, this.accountUsageStateWriteInFlight,
+      ...this.accountUsagePublishInFlight.values(),
+      ...this.accountUsageResponseInFlight.values(),
+      ...this.accountUsageAckInFlight.values()
+    ]);
   }
 
   isEnabled(): boolean {
     return this.enabled;
+  }
+
+  hasActiveSharing(): boolean {
+    return this.activeCredentialSyncs().length > 0 || this.state!.leases.some(isActiveSharingLease);
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
@@ -251,7 +290,7 @@ export class AccountSharingService implements vscode.Disposable {
     }
     if (!enabled) {
       const hasActiveLease = this.state!.leases.some((lease) => isActiveSharingLease(lease));
-      const hasCredentialSync = this.state!.credentialSyncs.length > 0;
+      const hasCredentialSync = this.activeCredentialSyncs().length > 0;
       if (hasActiveLease || hasCredentialSync) {
         throw new Error(
           hasActiveLease
@@ -283,6 +322,11 @@ export class AccountSharingService implements vscode.Disposable {
     };
   }
 
+  getIdentityKeys(): SharingKeyMaterial {
+    this.assertInitialized();
+    return { ...this.keys! };
+  }
+
   getTrustedPeers(): readonly SharingPeer[] {
     this.assertInitialized();
     return this.state!.peers.filter((peer) => peer.relationship === "trusted").map((peer) => ({ ...peer }));
@@ -300,17 +344,96 @@ export class AccountSharingService implements vscode.Disposable {
 
   getCredentialSyncs(): readonly CredentialSyncRecord[] {
     this.assertInitialized();
-    return this.state!.credentialSyncs.map((sync) => ({
+    return this.activeCredentialSyncs().map((sync) => ({
       ...sync,
       accountIds: [...sync.accountIds],
       pendingUpdate: sync.pendingUpdate ? { ...sync.pendingUpdate } : undefined
     }));
   }
 
+  private activeCredentialSyncs(): CredentialSyncRecord[] {
+    return this.state!.credentialSyncs.filter((sync) => !this.migratedSyncIds.has(sync.syncId));
+  }
+
+  async sendDirectMigration(peerUserId: string, message: DirectMigrationMessage): Promise<void> {
+    const peer = this.getTrustedPeers().find((entry) => entry.userId === peerUserId);
+    if (!peer || this.options.direct || !(await this.ensureRelayRegistration())) {
+      throw new Error("旧 Relay 上的好友连接尚未就绪");
+    }
+    const envelope = encryptSharingPayload(
+      message, this.keys!, this.getProfile().userId, peer.userId, peer.encryptionPublicKey
+    );
+    await this.request<SharingTransfer>("/v1/sharing/transfers", {
+      method: "POST",
+      body: JSON.stringify({
+        recipientUserId: peer.userId,
+        expiresAt: this.now() + DIRECT_MIGRATION_MESSAGE_LIFETIME_MS,
+        envelope
+      })
+    });
+  }
+
+  async migratePrimarySync(syncId: string, destination: AccountSharingService): Promise<void> {
+    const sync = this.activeCredentialSyncs().find((record) => record.syncId === syncId && record.role === "primary");
+    if (!sync || sync.peerUserId !== destination.options.direct?.peer.userId) {
+      throw new Error("找不到可迁移的续期关系");
+    }
+    if (sync.state !== "active" || sync.pendingUpdate) {
+      throw new Error("请等当前续期更新完成后再迁移");
+    }
+    const migrated = await withRenewingSchedulerLease(this.repo, `credential-sync-${syncId}`, 60_000, 1000, async () => {
+      await this.ensureRelayRegistration();
+      const route = `/v1/sharing/credential-syncs/${encodeURIComponent(syncId)}`;
+      const snapshot = await this.request<CredentialSyncRelayRecord>(route);
+      if (snapshot.state !== "active" || snapshot.version !== sync.version || snapshot.acknowledgedVersion < snapshot.version) {
+        throw new Error("请等好友确认当前续期版本后再迁移");
+      }
+      await destination.request(`${route}/import`, { method: "POST", body: JSON.stringify(snapshot) });
+      await destination.adoptSync(sync, this.accountUsageState);
+      await this.markSyncMigrated(syncId);
+      return true;
+    });
+    if (!migrated) {
+      throw new Error("旧续期正在更新，请稍后重试迁移");
+    }
+  }
+
+  async takeLegacyFollower(
+    remote: CredentialSyncRelayRecord, destination: AccountSharingService
+  ): Promise<CredentialSyncRecord | undefined> {
+    const sync = this.state!.credentialSyncs.find((record) =>
+      record.syncId === remote.syncId && record.role === "follower" && record.peerUserId === remote.fromUserId
+    );
+    if (!sync || remote.version < sync.version) {
+      return undefined;
+    }
+    await destination.adoptSync({ ...sync, acknowledgedVersion: 0 }, this.accountUsageState);
+    await this.markSyncMigrated(sync.syncId);
+    return destination.state!.credentialSyncs.find((record) => record.syncId === sync.syncId);
+  }
+
+  private async adoptSync(sync: CredentialSyncRecord, usage: AccountUsageState): Promise<void> {
+    if (this.state!.credentialSyncs.some((record) => record.syncId === sync.syncId)) {
+      return;
+    }
+    const adopted: CredentialSyncRecord = { ...sync, accountIds: [...sync.accountIds], transport: "direct" };
+    this.state!.credentialSyncs.push(adopted);
+    this.accountUsageState.sources.push(...usage.sources.filter((source) => source.syncId === sync.syncId));
+    await this.persistState();
+    await this.persistAccountUsageState();
+    await Promise.all(adopted.accountIds.map((accountId) => this.reconcileAccountCredentialSyncMarker(accountId)));
+  }
+
+  private async markSyncMigrated(syncId: string): Promise<void> {
+    this.migratedSyncIds.add(syncId);
+    await this.persistState();
+    this.onChanged();
+  }
+
   async refreshRemoteAccountUsage(accountId: string, syncId?: string): Promise<void> {
     this.assertInitialized();
     this.assertEnabled();
-    const syncs = this.state!.credentialSyncs.filter(
+    const syncs = this.activeCredentialSyncs().filter(
       (sync) =>
         sync.role === "primary" &&
         sync.state === "active" &&
@@ -367,7 +490,7 @@ export class AccountSharingService implements vscode.Disposable {
     return {
       userId: this.state!.profile.userId,
       displayName: this.state!.profile.displayName,
-      relayConfigured: Boolean(this.getRelayUrl()),
+      relayConfigured: Boolean(this.options.direct || this.getRelayUrl()),
       lastSyncAt: this.lastSyncAt,
       lastSyncError: this.lastSyncError,
       peers: this.getTrustedPeers().concat(
@@ -378,7 +501,7 @@ export class AccountSharingService implements vscode.Disposable {
         fromUserId: request.fromUserId,
         fromDisplayName: request.fromProfile?.displayName ?? request.fromUserId
       })),
-      credentialSyncs: this.state!.credentialSyncs.map(
+      credentialSyncs: this.activeCredentialSyncs().map(
         (sync): DashboardCredentialSyncViewModel => ({
           syncId: sync.syncId,
           role: sync.role,
@@ -390,8 +513,8 @@ export class AccountSharingService implements vscode.Disposable {
         })
       ),
       usageReadAvailable:
-        Boolean(this.getRelayUrl()) &&
-        this.state!.credentialSyncs.some((sync) => sync.role === "primary" && sync.state === "active"),
+        Boolean(this.options.direct || this.getRelayUrl()) &&
+        this.activeCredentialSyncs().some((sync) => sync.role === "primary" && sync.state === "active"),
       usageReadPending: this.accountUsageState.pendingRequests.length > 0,
       usageReadLastAt:
         this.accountUsageState.sources.reduce((latest, source) => Math.max(latest, source.receivedAt), 0) || undefined,
@@ -401,16 +524,19 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   async poll(): Promise<void> {
-    if (this.disposed || !this.initialized || !this.enabled || this.pollInFlight) {
+    if (this.pollInFlight) {
+      return this.pollInFlight;
+    }
+    if (this.disposed || !this.initialized || !this.enabled || (!this.options.direct && !this.getRelayUrl())) {
       return;
     }
     this.relayPollActive = true;
     this.pollInFlight = this.pollInternal()
       .then(() => {
         this.relaySshFallback?.recordDirectSuccess();
-        this.lastSyncAt = this.now();
+        this.lastSyncAt = this.options.direct ? this.options.direct.lastExchangeAt() : this.now();
         this.lastSyncError = undefined;
-        void this.persistSyncHealth();
+        return this.persistSyncHealth();
       })
       .catch(async (error: unknown) => {
         this.relayPollActive = false;
@@ -419,10 +545,9 @@ export class AccountSharingService implements vscode.Disposable {
         } else {
           this.relaySshFallback?.recordDirectSuccess();
         }
-        this.lastSyncAt = this.now();
         const message = describeError(error);
         this.lastSyncError = message;
-        void this.persistSyncHealth();
+        await this.persistSyncHealth();
         if (!this.disposed) {
           console.warn(`[codexAccounts] account sharing sync failed: ${message}`);
           // Sync health is diagnostic state only. Do not rebuild the Dashboard
@@ -474,7 +599,7 @@ export class AccountSharingService implements vscode.Disposable {
     if (!peer) {
       throw new Error("共享好友不存在");
     }
-    const normalized = note.trim().slice(0, 80);
+    const normalized = normalizePeerNote(note);
     peer.note = normalized || undefined;
     await this.persistState();
     this.onChanged();
@@ -497,7 +622,7 @@ export class AccountSharingService implements vscode.Disposable {
     if (activeLease) {
       throw new Error("该好友仍有活动共享租约，请先归还账号后再删除好友");
     }
-    if (this.state!.credentialSyncs.some((sync) => sync.peerUserId === userId)) {
+    if (this.activeCredentialSyncs().some((sync) => sync.peerUserId === userId)) {
       throw new Error("该好友仍有续期同步，请先停止同步后再删除好友");
     }
     const choice = await vscode.window.showWarningMessage(
@@ -577,7 +702,7 @@ export class AccountSharingService implements vscode.Disposable {
     const activeLeases = this.state!.leases.filter(
       (lease) => lease.state !== "returned" && lease.state !== "failed" && lease.state !== "expired"
     );
-    if (activeLeases.length > 0 || this.state!.credentialSyncs.length > 0) {
+    if (activeLeases.length > 0 || this.activeCredentialSyncs().length > 0) {
       void vscode.window.showWarningMessage("当前存在活动共享或续期同步，请先停止后再重新生成共享 ID。 ");
       return;
     }
@@ -602,6 +727,7 @@ export class AccountSharingService implements vscode.Disposable {
     this.state.profile.displayName = displayName;
     this.relayToken = undefined;
     this.relayRegistrationValidatedAt = undefined;
+    this.migratedSyncIds.clear();
     this.accountUsageState = createEmptyAccountUsageState();
     this.accountUsageRefreshResults.clear();
     this.accountUsageRefreshResponses.clear();
@@ -663,7 +789,7 @@ export class AccountSharingService implements vscode.Disposable {
       throw new Error("同步对象尚未接受好友请求");
     }
     if (
-      this.state!.credentialSyncs.some(
+      this.activeCredentialSyncs().some(
         (sync) => sync.peerUserId === peer.userId && sync.accountIds.some((id) => uniqueIds.includes(id))
       )
     ) {
@@ -719,6 +845,7 @@ export class AccountSharingService implements vscode.Disposable {
     );
     const record: CredentialSyncRecord = {
       syncId,
+      ...(this.options.direct ? { transport: "direct" as const } : {}),
       role: "primary",
       state: "pending",
       peerUserId: peer.userId,
@@ -752,7 +879,7 @@ export class AccountSharingService implements vscode.Disposable {
     this.assertEnabled();
     await this.ensureRelayRegistration();
     const normalizedSyncId = syncId?.trim();
-    const sync = this.state!.credentialSyncs.find(
+    const sync = this.activeCredentialSyncs().find(
       (candidate) =>
         candidate.accountIds.includes(accountId) &&
         (normalizedSyncId === undefined || normalizedSyncId.length === 0 || candidate.syncId === normalizedSyncId)
@@ -800,7 +927,6 @@ export class AccountSharingService implements vscode.Disposable {
         .filter((account): account is CodexAccountRecord => Boolean(account))
         .map((account) => [account.id, Boolean(account.balancePoolEnabled)])
     );
-    await this.repo.removeFromBalancePool(uniqueIds);
     const leaseId = randomUUID();
     const packageValue: SharingPackage = {
       schema: SHARING_PACKAGE_SCHEMA,
@@ -808,30 +934,12 @@ export class AccountSharingService implements vscode.Disposable {
       expiresAt,
       accounts
     };
-    let transfer: SharingTransfer;
-    try {
-      const envelope = encryptSharingPayload(
-        packageValue,
-        this.keys!,
-        this.getProfile().userId,
-        peer.userId,
-        peer.encryptionPublicKey,
-        this.now()
-      );
-      transfer = await this.request<SharingTransfer>("/v1/sharing/transfers", {
-        method: "POST",
-        body: JSON.stringify({ recipientUserId: peer.userId, expiresAt, envelope })
-      });
-    } catch (error) {
-      for (const [accountId, enabled] of previousPoolState) {
-        await this.repo.setBalancePoolMembership(accountId, enabled).catch(() => undefined);
-      }
-      throw error;
-    }
-
+    const envelope = encryptSharingPayload(
+      packageValue, this.keys!, this.getProfile().userId, peer.userId, peer.encryptionPublicKey, this.now()
+    );
     const lease: SharingLease = {
       leaseId,
-      transferId: transfer.id,
+      transferId: leaseId,
       direction: "outgoing",
       state: "shared",
       peerUserId: peer.userId,
@@ -846,18 +954,65 @@ export class AccountSharingService implements vscode.Disposable {
           accountId: account.id,
           isHidden: Boolean(account.isHidden),
           balancePoolEnabled: Boolean(account.balancePoolEnabled)
-        }))
+        })),
+      ...(this.options.direct ? { transport: "direct" as const, pendingEnvelope: envelope } : {})
     };
-    this.state!.leases = [...this.state!.leases.filter((candidate) => candidate.leaseId !== leaseId), lease];
-    for (const accountId of uniqueIds) {
-      await this.repo.setAccountSharingInfo(accountId, sharingInfoForLease(lease, "shared"));
+    await this.repo.removeFromBalancePool(uniqueIds);
+    if (this.options.direct) {
+      this.state!.leases.push(lease);
+      await this.persistState();
+      try {
+        await this.publishDirectLease(lease);
+      } catch (error) {
+        this.onChanged();
+        throw new Error(`直连借出已保存，连接恢复后会继续处理。 ${describeError(error)}`);
+      }
+    } else {
+      try {
+        const transfer = await this.request<SharingTransfer>("/v1/sharing/transfers", {
+          method: "POST",
+          body: JSON.stringify({ recipientUserId: peer.userId, expiresAt, envelope })
+        });
+        lease.transferId = transfer.id;
+      } catch (error) {
+        for (const [accountId, enabled] of previousPoolState) {
+          await this.repo.setBalancePoolMembership(accountId, enabled).catch(() => undefined);
+        }
+        throw error;
+      }
+      this.state!.leases.push(lease);
+      await this.markOutgoingLease(lease);
     }
-    await this.repo.hideAccounts(uniqueIds);
     await this.persistState();
     this.onChanged();
     void vscode.window.showInformationMessage(
       `已将 ${uniqueIds.length} 个账号共享给 ${peer.displayName}，归还期限为 ${formatDate(expiresAt)}。`
     );
+  }
+
+  private async markOutgoingLease(lease: SharingLease): Promise<void> {
+    for (const accountId of lease.accountIds) {
+      await this.repo.setAccountSharingInfo(accountId, sharingInfoForLease(lease, "shared"));
+    }
+    await this.repo.hideAccounts(lease.accountIds);
+  }
+
+  private async publishDirectLease(lease: SharingLease): Promise<void> {
+    const envelope = lease.pendingEnvelope;
+    if (!envelope) {
+      return;
+    }
+    // Keep the owner marked as lent out until a response or a later poll
+    // determines whether the peer recorded the hand-off.
+    await this.markOutgoingLease(lease);
+    await this.request("/v1/sharing/transfers", {
+      method: "POST",
+      body: JSON.stringify({
+        transferId: lease.transferId, recipientUserId: lease.peerUserId, expiresAt: lease.expiresAt, envelope
+      })
+    });
+    lease.pendingEnvelope = undefined;
+    await this.persistState();
   }
 
   async returnLease(
@@ -878,6 +1033,10 @@ export class AccountSharingService implements vscode.Disposable {
       : [...lease.accountIds];
     if (targetIds.length === 0) {
       return false;
+    }
+    if (lease.pendingReturn) {
+      await this.submitReturn(lease, lease.pendingReturn);
+      return true;
     }
     const accounts = await Promise.all(targetIds.map((accountId) => this.repo.getAccount(accountId)));
     for (const account of accounts) {
@@ -925,29 +1084,31 @@ export class AccountSharingService implements vscode.Disposable {
     lease.state = "return_pending";
     lease.returnReason = reason;
     await this.markLeaseAccounts(lease, "return_pending", targetIds);
+    const submission = { accountIds: targetIds, complete: returningAll, returnEnvelope: returnPayload };
+    if (lease.transport === "direct") {
+      lease.pendingReturn = submission;
+    }
     await this.persistState();
     this.scheduleReturnConfirmationPolling(lease.leaseId);
-    let transfer: SharingTransfer;
     try {
-      transfer = await this.request<SharingTransfer>(
-        `/v1/sharing/transfers/${encodeURIComponent(lease.transferId)}/return`,
-        {
-          method: "POST",
-          body: JSON.stringify({ accountIds: targetIds, complete: returningAll, returnEnvelope: returnPayload })
-        }
-      );
+      await this.submitReturn(lease, submission);
     } catch (error) {
       this.onChanged();
       throw error;
     }
-    // The encrypted return package is already durable in Relay. Remove the
-    // follower-side account immediately after the server accepts the return;
-    // owner acknowledgement only completes the local lease bookkeeping.
-    await this.removeIncomingLeaseAccounts(lease, targetIds);
+    return true;
+  }
+
+  private async submitReturn(lease: SharingLease, submission: NonNullable<SharingLease["pendingReturn"]>): Promise<void> {
+    const transfer = await this.request<SharingTransfer>(
+      `/v1/sharing/transfers/${encodeURIComponent(lease.transferId)}/return`,
+      { method: "POST", body: JSON.stringify(submission) }
+    );
+    await this.removeIncomingLeaseAccounts(lease, submission.accountIds);
+    lease.pendingReturn = undefined;
     await this.applyIncomingReturnConfirmation(lease, transfer.ownerConfirmedAccountIds);
     await this.persistState();
     this.onChanged();
-    return true;
   }
 
   async returnAccount(accountId: string): Promise<boolean> {
@@ -1015,6 +1176,7 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async pollInternal(): Promise<void> {
+    await this.options.direct?.poll();
     if (!(await this.ensureRelayRegistration())) {
       return;
     }
@@ -1063,7 +1225,10 @@ export class AccountSharingService implements vscode.Disposable {
       this.onChanged();
     }
     for (const remote of incoming.credentialSyncs ?? []) {
-      const local = this.state!.credentialSyncs.find((candidate) => candidate.syncId === remote.syncId);
+      if (this.migratedSyncIds.has(remote.syncId)) {
+        continue;
+      }
+      let local = this.state!.credentialSyncs.find((candidate) => candidate.syncId === remote.syncId);
       if (remote.state === "stopped") {
         if (local?.role === "follower") {
           await this.clearCredentialSyncLocally(local, true);
@@ -1087,6 +1252,11 @@ export class AccountSharingService implements vscode.Disposable {
       if (local?.role === "primary") {
         continue;
       }
+      let packageValue: CredentialSyncPackage | undefined;
+      if (!local && this.options.direct) {
+        packageValue = this.decryptCredentialSyncSnapshot(remote, peer);
+        local = await this.options.direct.adoptFollower(remote);
+      }
       if (local && remote.version <= local.version) {
         if ((local.acknowledgedVersion ?? 0) < local.version) {
           await this.acknowledgeCredentialSyncVersion(local, local.version);
@@ -1095,8 +1265,9 @@ export class AccountSharingService implements vscode.Disposable {
         continue;
       }
 
-      const packageValue = this.decryptCredentialSyncSnapshot(remote, peer);
-      const accountIds = await this.applyCredentialSyncSnapshot(packageValue, remote.syncId, peer);
+      packageValue ??= this.decryptCredentialSyncSnapshot(remote, peer);
+      const snapshot = packageValue;
+      const accountIds = await this.serializeImports(() => this.applyCredentialSyncSnapshot(snapshot, remote.syncId, peer));
       if (local) {
         local.version = remote.version;
         local.acknowledgedVersion = local.acknowledgedVersion ?? 0;
@@ -1104,6 +1275,7 @@ export class AccountSharingService implements vscode.Disposable {
       } else {
         const record: CredentialSyncRecord = {
           syncId: remote.syncId,
+          ...(this.options.direct ? { transport: "direct" as const } : {}),
           role: "follower",
           state: "active",
           peerUserId: peer.userId,
@@ -1123,7 +1295,7 @@ export class AccountSharingService implements vscode.Disposable {
       changed = true;
     }
 
-    for (const pending of this.state!.credentialSyncs.filter(
+    for (const pending of this.activeCredentialSyncs().filter(
       (sync) => sync.role === "primary" && sync.state === "pending"
     )) {
       try {
@@ -1145,7 +1317,7 @@ export class AccountSharingService implements vscode.Disposable {
       this.onChanged();
     }
     for (const remote of sent.credentialSyncs ?? []) {
-      const local = this.state!.credentialSyncs.find(
+      const local = this.activeCredentialSyncs().find(
         (candidate) => candidate.syncId === remote.syncId && candidate.role === "primary"
       );
       if (!local) {
@@ -1492,7 +1664,7 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private scheduleFollowerAccountUsageUpdates(): void {
-    const syncs = this.state!.credentialSyncs.filter((sync) => sync.role === "follower" && sync.state === "active");
+    const syncs = this.activeCredentialSyncs().filter((sync) => sync.role === "follower" && sync.state === "active");
     for (const sync of syncs) {
       if (this.accountUsagePublishInFlight.has(sync.syncId)) {
         continue;
@@ -1670,7 +1842,7 @@ export class AccountSharingService implements vscode.Disposable {
 
   private async persistAccountUsageState(): Promise<void> {
     const write = this.accountUsageStateWriteInFlight.then(() =>
-      writeAccountUsageState(getPrivateStatePaths(this.context).root, this.accountUsageState)
+      writeAccountUsageState(this.sharingStatePaths().root, this.accountUsageState)
     );
     this.accountUsageStateWriteInFlight = write.catch(() => undefined);
     await write;
@@ -1684,7 +1856,7 @@ export class AccountSharingService implements vscode.Disposable {
         .map((request) => [request.syncId, request])
     );
     const now = this.now();
-    const syncs = this.state!.credentialSyncs.filter((sync) => sync.role === "primary" && sync.state === "active");
+    const syncs = this.activeCredentialSyncs().filter((sync) => sync.role === "primary" && sync.state === "active");
     return syncs.flatMap((sync) => {
       const source = sourcesBySyncId.get(sync.syncId);
       const peer = this.state!.peers.find((candidate) => candidate.userId === sync.peerUserId);
@@ -1719,7 +1891,7 @@ export class AccountSharingService implements vscode.Disposable {
     relaySnapshot?: CredentialSyncRelayRecord
   ): Promise<void> {
     await withRenewingSchedulerLease(this.repo, `credential-sync-${sync.syncId}`, 60_000, 0, async (leaseIsActive) => {
-      if (leaseIsActive()) {
+      if (leaseIsActive() && !this.migratedSyncIds.has(sync.syncId)) {
         await this.publishCredentialSyncRecordLocked(sync, exported, relaySnapshot);
       }
     });
@@ -1912,6 +2084,7 @@ export class AccountSharingService implements vscode.Disposable {
     const accountIds: string[] = [];
     const syncInfo: CodexAccountCredentialSyncInfo = {
       syncId,
+      ...(this.options.direct ? { transport: "direct" as const } : {}),
       role: "follower",
       peerUserId: peer.userId,
       peerDisplayName: peer.displayName,
@@ -1937,7 +2110,8 @@ export class AccountSharingService implements vscode.Disposable {
       }
       const tokens = restoreSharedTokens(entry);
       tokens.refreshToken = undefined;
-      if (existing.credentialSync?.syncId !== syncId || existing.credentialSync.role !== "follower") {
+      if (existing.credentialSync?.syncId !== syncId || existing.credentialSync.role !== "follower" ||
+          existing.credentialSync.transport !== syncInfo.transport) {
         await this.repo.setAccountCredentialSyncInfo(existing.id, syncInfo);
       }
       await this.repo.updateTokens(existing.id, tokens);
@@ -2005,7 +2179,8 @@ export class AccountSharingService implements vscode.Disposable {
     if (removeFollowerAccounts && sync.role === "follower") {
       for (const accountId of accountIds) {
         const account = await this.repo.getAccount(accountId).catch(() => undefined);
-        if (account?.credentialSync?.syncId !== sync.syncId || account.credentialSync.role !== "follower") {
+        if (account?.credentialSync?.syncId !== sync.syncId || account.credentialSync.role !== "follower" ||
+            account.credentialSync.transport !== sync.transport) {
           continue;
         }
         await this.repo.setAccountCredentialSyncInfo(accountId, undefined);
@@ -2014,7 +2189,8 @@ export class AccountSharingService implements vscode.Disposable {
     }
     for (const accountId of sync.accountIds) {
       const account = await this.repo.getAccount(accountId).catch(() => undefined);
-      if (!removeFollowerAccounts && account?.credentialSync?.syncId === sync.syncId) {
+      if (!removeFollowerAccounts && account?.credentialSync?.syncId === sync.syncId &&
+          account.credentialSync.transport === sync.transport) {
         await this.repo.setAccountCredentialSyncInfo(accountId, undefined);
       }
     }
@@ -2035,10 +2211,12 @@ export class AccountSharingService implements vscode.Disposable {
     if (!account) {
       return;
     }
-    const sync = this.state!.credentialSyncs.find((candidate) => candidate.accountIds.includes(accountId));
+    const sync = this.activeCredentialSyncs().find((candidate) => candidate.accountIds.includes(accountId)) ??
+      this.options.findOtherSync?.(accountId);
     const next = sync
       ? {
           syncId: sync.syncId,
+          ...(sync.transport ? { transport: sync.transport } : {}),
           role: sync.role,
           peerUserId: sync.peerUserId,
           peerDisplayName: sync.peerDisplayName,
@@ -2048,6 +2226,7 @@ export class AccountSharingService implements vscode.Disposable {
     const current = account.credentialSync;
     if (
       current?.syncId === next?.syncId &&
+      current?.transport === next?.transport &&
       current?.role === next?.role &&
       current?.peerUserId === next?.peerUserId &&
       current?.peerDisplayName === next?.peerDisplayName &&
@@ -2067,7 +2246,14 @@ export class AccountSharingService implements vscode.Disposable {
    */
   private async recoverExpiredAccountSharing(): Promise<boolean> {
     const accounts = await this.repo.listAccounts();
-    const expired = accounts.filter((account) => account.sharing && account.sharing.expiresAt <= this.now());
+    const expired = accounts.filter((account) => {
+      if (!account.sharing || account.sharing.expiresAt > this.now()) {
+        return false;
+      }
+      return this.options.direct
+        ? this.state!.leases.some((lease) => lease.leaseId === account.sharing?.leaseId)
+        : account.sharing.transport !== "direct";
+    });
     if (expired.length === 0) {
       return false;
     }
@@ -2192,31 +2378,48 @@ export class AccountSharingService implements vscode.Disposable {
         const packageValue = decryptSharingPayload(transfer.envelope, this.keys!, this.getProfile().userId, {
           userId: peer.userId,
           identityPublicKey: peer.identityPublicKey
-        }) as SharingPackage;
+        }) as SharingPackage | DirectMigrationMessage;
+        if (packageValue?.schema === DIRECT_MIGRATION_SCHEMA) {
+          if (this.options.direct || !this.options.receiveDirectMigration) {
+            throw new Error("此设备暂不支持自动迁移");
+          }
+          try {
+            await this.options.receiveDirectMigration(peer, packageValue);
+            // A migration carries no loan. Close the existing relay delivery after processing it.
+            await this.request(`/v1/sharing/transfers/${encodeURIComponent(transfer.id)}/return`, { method: "POST" });
+          } catch {
+            // Retry on the next poll while the old sharing session continues to work.
+          }
+          continue;
+        }
         validateSharingPackage(packageValue, transfer);
-        await this.assertNoAccountConflict(packageValue.accounts);
-        const summary = await importSharedAccountsIntoBalancePool(this.repo, packageValue.accounts);
-        const localAccountIds = summary.accounts
-          .map((account) => account.accountId)
-          .filter((accountId): accountId is string => Boolean(accountId));
-        if (localAccountIds.length === 0) {
-          throw new Error("shared package did not import any account");
-        }
-        const lease: SharingLease = {
-          leaseId: packageValue.leaseId,
-          transferId: transfer.id,
-          direction: "incoming",
-          state: "received",
-          peerUserId: peer.userId,
-          peerDisplayName: peer.displayName,
-          accountIds: localAccountIds,
-          expiresAt: transfer.expiresAt,
-          createdAt: this.now()
-        };
-        this.state!.leases = [...this.state!.leases.filter((candidate) => candidate.leaseId !== lease.leaseId), lease];
-        for (const accountId of localAccountIds) {
-          await this.repo.setAccountSharingInfo(accountId, sharingInfoForLease(lease, "received"));
-        }
+        const { summary, lease, localAccountIds } = await this.serializeImports(async () => {
+          await this.assertNoAccountConflict(packageValue.accounts);
+          const summary = await importSharedAccountsIntoBalancePool(this.repo, packageValue.accounts);
+          const localAccountIds = summary.accounts
+            .map((account) => account.accountId)
+            .filter((accountId): accountId is string => Boolean(accountId));
+          if (localAccountIds.length === 0) {
+            throw new Error("shared package did not import any account");
+          }
+          const lease: SharingLease = {
+            leaseId: packageValue.leaseId,
+            transferId: transfer.id,
+            direction: "incoming",
+            state: "received",
+            peerUserId: peer.userId,
+            peerDisplayName: peer.displayName,
+            accountIds: localAccountIds,
+            expiresAt: transfer.expiresAt,
+            createdAt: this.now(),
+            ...(this.options.direct ? { transport: "direct" as const } : {})
+          };
+          this.state!.leases = [...this.state!.leases.filter((candidate) => candidate.leaseId !== lease.leaseId), lease];
+          for (const accountId of localAccountIds) {
+            await this.repo.setAccountSharingInfo(accountId, sharingInfoForLease(lease, "received"));
+          }
+          return { summary, lease, localAccountIds };
+        });
         this.state!.processedTransferIds.push(transfer.id);
         changed = true;
         await this.persistState();
@@ -2250,9 +2453,9 @@ export class AccountSharingService implements vscode.Disposable {
         });
       }
     }
-    this.state!.processedTransferIds = this.state!.processedTransferIds.slice(-MAX_PROCESSED_TRANSFERS);
-    await this.persistState();
     if (changed) {
+      this.state!.processedTransferIds = this.state!.processedTransferIds.slice(-MAX_PROCESSED_TRANSFERS);
+      await this.persistState();
       this.onChanged();
     }
   }
@@ -2265,6 +2468,9 @@ export class AccountSharingService implements vscode.Disposable {
     for (const lease of pending) {
       try {
         const before = JSON.stringify(lease);
+        if (lease.pendingReturn) {
+          await this.submitReturn(lease, lease.pendingReturn);
+        }
         const transfer = await this.request<SharingTransfer>(
           `/v1/sharing/transfers/${encodeURIComponent(lease.transferId)}`
         );
@@ -2492,9 +2698,13 @@ export class AccountSharingService implements vscode.Disposable {
     const outgoing = this.state!.leases.filter((lease) => lease.direction === "outgoing" && lease.state === "shared");
     for (const lease of outgoing) {
       const deadline = lease.handshakeDeadlineAt ?? lease.createdAt + SHARING_HANDSHAKE_TIMEOUT_MS;
-      if (deadline <= this.now()) {
+      if (deadline <= this.now() || (lease.pendingEnvelope && lease.expiresAt <= this.now())) {
         await this.cancelUnconfirmedShare(lease).catch((error: unknown) => {
           console.warn(`[codexAccounts] account sharing handshake cancellation failed: ${describeError(error)}`);
+        });
+      } else if (lease.pendingEnvelope) {
+        await this.publishDirectLease(lease).catch((error: unknown) => {
+          console.warn(`[codexAccounts] direct loan remains pending: ${describeError(error)}`);
         });
       }
     }
@@ -2540,17 +2750,24 @@ export class AccountSharingService implements vscode.Disposable {
     const result = await this.request<SharingTransfer>(
       `/v1/sharing/transfers/${encodeURIComponent(lease.transferId)}/cancel`,
       { method: "POST" }
-    );
-    if (result.state === "delivered") {
+    ).catch((error: unknown) => {
+      if (lease.pendingEnvelope && readStatusCode(error) === 404) {
+        return undefined;
+      }
+      throw error;
+    });
+    if (result?.state === "delivered") {
       lease.handshakeDeadlineAt = undefined;
+      lease.pendingEnvelope = undefined;
       await this.persistState();
       return;
     }
-    if (result.state !== "cancelled" && result.state !== "failed") {
+    if (result && result.state !== "cancelled" && result.state !== "failed") {
       return;
     }
     await this.finalizeOutgoingAccounts(lease, undefined, "failed");
     lease.handshakeDeadlineAt = undefined;
+    lease.pendingEnvelope = undefined;
     await this.persistState();
     this.onChanged();
     void vscode.window.showWarningMessage("共享接收端在 1 分钟内未确认，已自动取消，共享前账号状态已恢复。 ");
@@ -2651,6 +2868,9 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async ensureRelayRegistration(): Promise<boolean> {
+    if (this.options.direct) {
+      return true;
+    }
     const relayUrl = this.getRelayUrl();
     if (!relayUrl) {
       throw new Error("尚未配置共享 Relay URL");
@@ -2712,6 +2932,9 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async request<T = unknown>(path: string, init: RequestInit = {}, tokenOverride?: string): Promise<T> {
+    if (this.options.direct) {
+      return this.options.direct.request<T>(path, init);
+    }
     const relayUrl = this.getRelayUrl();
     if (!relayUrl) {
       throw new Error("尚未配置共享 Relay URL");
@@ -2855,7 +3078,7 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async loadLocalState(legacyDisplayName?: string): Promise<SharingLocalStateFile> {
-    const privateState = getPrivateStatePaths(this.context);
+    const privateState = this.sharingStatePaths();
     const storageDirectory = privateState.root;
     this.localStatePath = privateState.sharingState;
     await mkdir(storageDirectory, { recursive: true, mode: 0o700 });
@@ -2863,7 +3086,7 @@ export class AccountSharingService implements vscode.Disposable {
     try {
       const parsed = JSON.parse(await readFile(this.localStatePath, "utf8")) as unknown;
       if (isSharingLocalStateFile(parsed)) {
-        await this.clearLegacySecretStorage();
+          await this.clearLegacySecretStorage();
         return parsed;
       }
     } catch {
@@ -2872,7 +3095,7 @@ export class AccountSharingService implements vscode.Disposable {
 
     const generated: SharingLocalStateFile = {
       version: SHARING_LOCAL_STATE_VERSION,
-      keys: generateSharingKeyMaterial(),
+      keys: this.options.direct?.keys ?? generateSharingKeyMaterial(),
       state: stateSeedWithDisplayName(legacyDisplayName)
     };
     try {
@@ -2907,12 +3130,17 @@ export class AccountSharingService implements vscode.Disposable {
     if (!this.localStatePath || !this.keys || !this.state) {
       return;
     }
-    await this.writeLocalStateFile({
-      version: SHARING_LOCAL_STATE_VERSION,
-      keys: this.keys,
-      relayToken: this.relayToken,
-      state: this.state
+    const write = this.stateWrite.catch(() => undefined).then(() => {
+      return this.writeLocalStateFile({
+        version: SHARING_LOCAL_STATE_VERSION,
+        keys: this.keys!,
+        relayToken: this.relayToken,
+        state: this.state,
+        ...(this.migratedSyncIds.size ? { migratedSyncIds: [...this.migratedSyncIds] } : {})
+      });
     });
+    this.stateWrite = write;
+    await write;
   }
 
   private async writeLocalStateFile(value: SharingLocalStateFile): Promise<void> {
@@ -2926,6 +3154,9 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async clearLegacySecretStorage(): Promise<void> {
+    if (this.options.direct) {
+      return;
+    }
     await Promise.allSettled([
       this.context.secrets.delete(SHARING_KEYS_SECRET),
       this.context.secrets.delete(SHARING_RELAY_TOKEN_SECRET)
@@ -2934,7 +3165,7 @@ export class AccountSharingService implements vscode.Disposable {
 
   private async persistSyncHealth(): Promise<void> {
     await writeFile(
-      getPrivateStatePaths(this.context).sharingHealth,
+      this.sharingStatePaths().sharingHealth,
       JSON.stringify(
         {
           lastSyncAt: this.lastSyncAt,
@@ -2945,6 +3176,12 @@ export class AccountSharingService implements vscode.Disposable {
       ),
       { encoding: "utf8", mode: 0o600 }
     ).catch(() => undefined);
+  }
+
+  private sharingStatePaths(): ReturnType<typeof getPrivateStatePaths> {
+    return this.options.direct
+      ? getPrivateStatePaths(undefined, { CODEX_ACCOUNTS_PRIVATE_DIR: this.options.direct.directory })
+      : getPrivateStatePaths(this.context);
   }
 
   private async assertNoAccountConflict(entries: readonly SharedCodexAccountJson[]): Promise<void> {
@@ -2961,6 +3198,10 @@ export class AccountSharingService implements vscode.Disposable {
         throw new Error(`接收端已存在账号 ${conflict.email}，为避免覆盖本地账号，本次共享未导入`);
       }
     }
+  }
+
+  private serializeImports<T>(operation: () => Promise<T>): Promise<T> {
+    return this.options.serializeImports ? this.options.serializeImports(operation) : operation();
   }
 
   private async markLeaseAccounts(

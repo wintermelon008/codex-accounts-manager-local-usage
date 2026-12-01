@@ -1,6 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { renderDashboardShell } from "../src/presentation/dashboard/shell";
+
+vi.mock("vscode", () => ({
+  Uri: {
+    joinPath: (_base: unknown, ...parts: string[]) => ({ with: () => parts.join("/") })
+  }
+}));
 
 const projectRoot = path.resolve(__dirname, "..");
 
@@ -15,9 +22,26 @@ describe("local usage dashboard placement and responsive guards", () => {
     expect(main).toContain("label={snapshot.copy.addAccount}");
     expect(main).toContain("onClick={modals.openAddAccountModal}");
     expect(main).toContain('class="brand-version"');
-    expect(main).toContain("v{packageJson.version}");
+    expect(main).toContain("v{extensionVersion}");
     expect(main).not.toContain('id="aboutOpenButton"');
     expect(main).not.toContain("<AboutModal");
+  });
+
+  it("passes the installed extension version to the dashboard at runtime", () => {
+    const context = {
+      extensionUri: {},
+      extension: { packageJSON: { version: "0.1.21-dev" } }
+    } as Parameters<typeof renderDashboardShell>[0];
+    const webview = {
+      asWebviewUri: (uri: unknown) => uri,
+      cspSource: "test-webview"
+    } as Parameters<typeof renderDashboardShell>[1];
+
+    const html = renderDashboardShell(context, webview, { resolveLanguage: () => "en" });
+    const main = fs.readFileSync(path.join(projectRoot, "webview-src/dashboard/main.tsx"), "utf8");
+    expect(html).toContain('data-extension-version="0.1.21-dev"');
+    expect(main).toContain('extensionVersion={app.dataset["extensionVersion"]}');
+    expect(main).not.toContain('from "../../package.json"');
   });
 
   it("keeps the local usage section after the saved-account grid in normal document flow", () => {

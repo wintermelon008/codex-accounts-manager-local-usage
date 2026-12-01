@@ -9,7 +9,8 @@
     "node": ">=22.5"
   },
   "bin": {
-    "manager-gateway": "./src/cli.mjs"
+    "manager-gateway": "./src/cli.mjs",
+    "manager-sharing-relay": "./src/sharing-cli.mjs"
   },
   "files": [
     "src",
@@ -23,6 +24,7 @@
     "test": "node --test test/*.test.mjs",
     "check": "npm test",
     "start": "node src/cli.mjs",
+    "start:sharing": "node src/sharing-cli.mjs",
     "package:check": "npm test && npm pack --dry-run",
     "package": "npm run package:check && node -e \"require('fs').mkdirSync('dist', { recursive: true })\" && npm pack --pack-destination dist"
   }

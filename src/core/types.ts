@@ -49,6 +49,7 @@ export type CodexAccountSharingState = "shared" | "received" | "return_pending";
 
 /** Local role for a durable cross-device credential sync. */
 export interface CodexAccountCredentialSyncInfo {
+  transport?: "direct";
   syncId: string;
   role: "primary" | "follower";
   peerUserId: string;
@@ -58,6 +59,7 @@ export interface CodexAccountCredentialSyncInfo {
 
 /** Non-secret lease metadata for an explicitly shared account. */
 export interface CodexAccountSharingInfo {
+  transport?: "direct";
   leaseId: string;
   transferId?: string;
   direction: CodexAccountSharingDirection;

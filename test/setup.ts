@@ -20,6 +20,7 @@ vi.mock("vscode", () => ({
   env: {
     language: "en",
     clipboard: {
+      readText: vi.fn(async () => ""),
       writeText: vi.fn()
     },
     openExternal: vi.fn(async () => true),

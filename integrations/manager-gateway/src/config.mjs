@@ -3,15 +3,16 @@ import path from "node:path";
 
 const DEFAULT_GATEWAY_HOST = "127.0.0.1";
 const DEFAULT_GATEWAY_PORT = 43118;
+const DEFAULT_SHARING_PORT = 43120;
 const DEFAULT_MANAGER_CONTROL_URL = "http://127.0.0.1:43117";
 const DEFAULT_WORKBENCH_DATA_URL = "http://127.0.0.1:43119";
-const DEFAULT_GATEWAY_STATE_DIR = path.join(
+const DEFAULT_MANAGER_STATE_DIR = path.join(
   os.homedir(),
   ".local",
   "state",
-  "codex-accounts-manager",
-  "gateway"
+  "codex-accounts-manager"
 );
+const DEFAULT_GATEWAY_STATE_DIR = path.join(DEFAULT_MANAGER_STATE_DIR, "gateway");
 const DEFAULT_ATTACHMENT_TTL_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 
@@ -82,6 +83,25 @@ export function loadConfig(env = process.env) {
       model: optional(env.MANAGER_GATEWAY_RESEARCH_MODEL) ?? "gpt-5.6"
     },
     maxSessions: parseBoundedInteger(env.MANAGER_GATEWAY_MAX_SESSIONS, 4, 1, 32)
+  };
+}
+
+export function loadSharingConfig(env = process.env) {
+  const bootstrapToken = optional(env.MANAGER_GATEWAY_SHARING_BOOTSTRAP_TOKEN);
+  if (!bootstrapToken) {
+    throw new Error("MANAGER_GATEWAY_SHARING_BOOTSTRAP_TOKEN is required");
+  }
+  const host = optional(env.MANAGER_GATEWAY_HOST) ?? DEFAULT_GATEWAY_HOST;
+  return {
+    server: {
+      host,
+      port: parsePort(env.MANAGER_GATEWAY_PORT, DEFAULT_SHARING_PORT),
+      corsOrigin: optional(env.MANAGER_GATEWAY_CORS_ORIGIN)
+    },
+    sharing: {
+      bootstrapToken,
+      stateDir: optional(env.MANAGER_GATEWAY_SHARING_STATE_DIR) ?? path.join(DEFAULT_MANAGER_STATE_DIR, "sharing-relay")
+    }
   };
 }
 

@@ -26,7 +26,7 @@ import { handleDashboardSettingUpdate, pickDashboardCodexAppPath } from "./setti
 import { clearDashboardAccountOrder, getDashboardAccountOrder, setDashboardAccountOrder } from "./accountOrder";
 import { clearDashboardAccountScope, setDashboardAccountScope } from "./accountScope";
 import { setSeamlessSwitchPriority } from "./accountPriority";
-import type { AccountSharingService } from "../../sharing";
+import type { DeviceSharingService } from "../../sharing";
 import { getActiveManagerIntegrationHost } from "../../integrations";
 import { readDashboardSeamlessRuntime, type HotSwitchRuntimeStatusSource } from "./seamlessRuntimeStatus";
 import { getWakeupService } from "../workbench/wakeupRegistration";
@@ -46,7 +46,7 @@ type PublishDashboardSnapshotParams = {
   schedulePublishState: () => void;
   scheduleLocalUsageRefresh?: (nextRefreshAt: number) => void;
   usageAnalytics?: LocalUsageAnalyticsService;
-  accountSharing?: AccountSharingService;
+  accountSharing?: DeviceSharingService;
   hotSwitchRuntime?: HotSwitchRuntimeStatusSource;
   lastPublishedStateSignature?: string;
   force?: boolean;
@@ -114,7 +114,7 @@ class DashboardPanelController {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly repo: AccountsRepository,
-    private readonly accountSharing?: AccountSharingService,
+    private readonly accountSharing?: DeviceSharingService,
     private readonly requestQuotaCountdownAfterManualReset?: (accountId: string) => void,
     private readonly hotSwitchRuntime?: HotSwitchRuntimeStatusSource
   ) {
@@ -432,7 +432,7 @@ export function getDashboardLocalUsageRefreshDelay(nextRefreshAt: number, now = 
 export function openQuotaSummaryPanel(
   context: vscode.ExtensionContext,
   repo: AccountsRepository,
-  accountSharing?: AccountSharingService,
+  accountSharing?: DeviceSharingService,
   requestQuotaCountdownAfterManualReset?: (accountId: string) => void,
   hotSwitchRuntime?: HotSwitchRuntimeStatusSource
 ): void {

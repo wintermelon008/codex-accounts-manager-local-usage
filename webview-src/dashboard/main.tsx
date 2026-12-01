@@ -1,6 +1,5 @@
 import { render } from "preact";
 import { useEffect, useMemo, useReducer, useRef, useState } from "preact/hooks";
-import packageJson from "../../package.json";
 import type { CodexAccountGroup } from "../../src/core/types";
 import {
   DASHBOARD_ACCOUNT_PRIORITY_LIMIT,
@@ -117,7 +116,7 @@ function orderDashboardAccountsForDisplay<T extends {
   return orderAccountsByPriority(accounts, priorityAccountIds, getCurrentDashboardAccountId(accounts));
 }
 
-function App() {
+function App({ extensionVersion }: { extensionVersion?: string }) {
   const [state, dispatch] = useReducer(reducer, undefined, createInitialState);
   const lastDashboardAccountOrderRef = useRef("");
   const lastDashboardAccountScopeRef = useRef("");
@@ -678,7 +677,7 @@ function App() {
               <img class="logo" src={snapshot.logoUri} alt="Codex Accounts Manager logo" />
               <div>
                 <h1>
-                  Codex Accounts Manager <span class="brand-version">v{packageJson.version}</span>
+                  Codex Accounts Manager {extensionVersion ? <span class="brand-version">v{extensionVersion}</span> : null}
                 </h1>
               </div>
             </div>
@@ -2101,4 +2100,5 @@ function resolveAccountPlanFilterEmptyLabel(lang: string): string {
   return "No accounts match the current plan, group, and hidden-account filters. Clear plan filters to show every plan.";
 }
 
-render(<App />, document.getElementById("app")!);
+const app = document.getElementById("app")!;
+render(<App extensionVersion={app.dataset["extensionVersion"]} />, app);

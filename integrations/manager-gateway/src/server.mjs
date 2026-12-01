@@ -7,9 +7,9 @@ const MAX_BODY_BYTES = 1_000_000;
 const MAX_SESSION_BODY_BYTES = 8_000_000;
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "quota_exhausted"]);
 
-export function createGatewayServer({ sessions, config, usage, sharingRelay, attachments }) {
+export function createGatewayServer({ sessions, config, usage, sharingRelay, attachments, sharingOnly = false }) {
   return http.createServer((request, response) => {
-    void handleRequest(request, response, { sessions, config, usage, sharingRelay, attachments }).catch((error) => {
+    void handleRequest(request, response, { sessions, config, usage, sharingRelay, attachments, sharingOnly }).catch((error) => {
       if (!response.headersSent) {
         sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) }, config);
       } else if (!response.destroyed) {
@@ -40,21 +40,27 @@ export function listen(server, host, port) {
   });
 }
 
-async function handleRequest(request, response, { sessions, config, usage, sharingRelay, attachments }) {
-  const url = new URL(request.url ?? "/", `http://${config.server.host}`);
+async function handleRequest(request, response, { sessions, config, usage, sharingRelay, attachments, sharingOnly }) {
+  const url = new URL(request.url ?? "/", "http://localhost");
+  const isHealthCheck = request.method === "GET" && url.pathname === "/healthz";
+  const isSharingPath = url.pathname === "/v1/sharing" || url.pathname.startsWith("/v1/sharing/");
+  if (sharingOnly && !isHealthCheck && !isSharingPath) {
+    sendJson(response, 404, { error: "not found" }, config);
+    return;
+  }
   applyCors(response, config);
   if (request.method === "OPTIONS") {
     response.writeHead(204, corsHeaders(config));
     response.end();
     return;
   }
-  if (request.method === "GET" && url.pathname === "/healthz") {
+  if (isHealthCheck) {
     sendJson(
       response,
       200,
       {
         ok: true,
-        service: "codex-accounts-manager-gateway",
+        service: sharingOnly ? "codex-accounts-manager-sharing-relay" : "codex-accounts-manager-gateway",
         api: "v1",
         sharingRelayConfigured: Boolean(sharingRelay)
       },
@@ -62,7 +68,7 @@ async function handleRequest(request, response, { sessions, config, usage, shari
     );
     return;
   }
-  if (url.pathname === "/v1/sharing" || url.pathname.startsWith("/v1/sharing/")) {
+  if (isSharingPath) {
     await handleSharingRequest(request, response, url, sharingRelay, config);
     return;
   }

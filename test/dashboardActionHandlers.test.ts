@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import * as vscode from "vscode";
+import type { DashboardActionPayload } from "../src/domain/dashboard/types";
 import type { DashboardActionContext } from "../src/presentation/dashboard/actionHandlers";
 import {
   getActiveManagerIntegrationHost,
@@ -36,6 +37,61 @@ vi.mock("../src/sessions", async () => {
 import { executeDashboardActionMessage } from "../src/presentation/dashboard/actionHandlers";
 
 describe("executeDashboardActionMessage", () => {
+  it.each<{ payload: DashboardActionPayload; expectedInput: string | undefined }>([
+    { payload: { sharingOperation: "copyDirectInvitation", url: "http://127.0.0.1:43121" }, expectedInput: "http://127.0.0.1:43121" },
+    { payload: { sharingOperation: "configureDirect", url: "http://127.0.0.1:43121" }, expectedInput: "http://127.0.0.1:43121" },
+    { payload: { sharingOperation: "joinDirect", text: "manager-peer:fixture" }, expectedInput: "manager-peer:fixture" },
+    { payload: { sharingOperation: "joinDirect" }, expectedInput: undefined }
+  ])("forwards the sharing form input for $payload.sharingOperation", async ({ payload, expectedInput }) => {
+    const useInput = vi.fn();
+    const result = await executeDashboardActionMessage(
+      {
+        context: {} as DashboardActionContext["context"],
+        repo: {} as DashboardActionContext["repo"],
+        resolveLanguage: () => "en",
+        schedulePublishState: vi.fn(),
+        publishState: vi.fn(),
+        oauth: {} as DashboardActionContext["oauth"],
+        announcements: {} as DashboardActionContext["announcements"],
+        getAnnouncementOptions: () => ({ version: "0.1.21", locale: "en" }),
+        accountSharing: { [payload.sharingOperation!]: useInput } as unknown as DashboardActionContext["accountSharing"]
+      },
+      { type: "dashboard:action", action: "manageSharing", requestId: "req-direct-form", payload }
+    );
+
+    expect(result.status).toBe("completed");
+    expect(useInput).toHaveBeenCalledWith(expectedInput);
+  });
+
+  it("shows the error when submitting a direct invitation fails", async () => {
+    const errorMessage = "直连邀请无效或已过期";
+    const joinDirect = vi.fn().mockRejectedValue(new Error(errorMessage));
+    const showError = vi.mocked(vscode.window.showErrorMessage);
+    showError.mockClear();
+    const result = await executeDashboardActionMessage(
+      {
+        context: {} as DashboardActionContext["context"],
+        repo: {} as DashboardActionContext["repo"],
+        resolveLanguage: () => "zh",
+        schedulePublishState: vi.fn(),
+        publishState: vi.fn(),
+        oauth: {} as DashboardActionContext["oauth"],
+        announcements: {} as DashboardActionContext["announcements"],
+        getAnnouncementOptions: () => ({ version: "0.1.21", locale: "zh" }),
+        accountSharing: { joinDirect } as unknown as DashboardActionContext["accountSharing"]
+      },
+      {
+        type: "dashboard:action",
+        action: "manageSharing",
+        requestId: "req-join-direct",
+        payload: { sharingOperation: "joinDirect" }
+      }
+    );
+
+    expect(result).toMatchObject({ status: "failed", errorMessage });
+    expect(showError).toHaveBeenCalledWith(errorMessage);
+  });
+
   it("forces a panel state publish for refreshView", async () => {
     const publishState = vi.fn().mockResolvedValue(undefined);
     const result = await executeDashboardActionMessage(

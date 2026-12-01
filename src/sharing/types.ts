@@ -9,6 +9,12 @@ export const SHARING_PACKAGE_SCHEMA = "codex-account-sharing-package/v1";
 export const SHARING_RETURN_PACKAGE_SCHEMA = "codex-account-sharing-return/v1";
 export const CREDENTIAL_SYNC_PACKAGE_SCHEMA = "codex-account-credential-sync/v1";
 export const ACCOUNT_USAGE_PACKAGE_SCHEMA = "codex-account-usage-package/v1";
+export const DIRECT_MIGRATION_SCHEMA = "codex-account-sharing-direct-migration/v1";
+
+export type DirectMigrationMessage = { schema: typeof DIRECT_MIGRATION_SCHEMA } & (
+  | { kind: "request" | "request-listener" }
+  | { kind: "offer" | "alternate-offer"; address: string }
+);
 
 export type SharingPublicProfile = {
   userId: string;
@@ -57,6 +63,7 @@ export type CredentialSyncPendingUpdate = {
 
 export type CredentialSyncRecord = {
   syncId: string;
+  transport?: "direct";
   role: "primary" | "follower";
   state: "pending" | "active";
   peerUserId: string;
@@ -132,6 +139,7 @@ export type AccountUsageUpdate = {
 
 export type SharingLease = {
   leaseId: string;
+  transport?: "direct";
   transferId: string;
   direction: "outgoing" | "incoming";
   state: "shared" | "received" | "return_pending" | "returned" | "expired" | "failed";
@@ -144,6 +152,9 @@ export type SharingLease = {
   returnReason?: "manual" | "expired" | "quota_exhausted";
   /** The sender-side confirmation deadline for the initial hand-off. */
   handshakeDeadlineAt?: number;
+  /** Encrypted hand-off retained until the direct peer records it. */
+  pendingEnvelope?: SharingEnvelope;
+  pendingReturn?: { accountIds: string[]; complete: boolean; returnEnvelope: SharingReturnEnvelope };
   /** Owner-local presentation/pool state captured before the account was hidden for sharing. */
   ownerAccountStates?: Array<{
     accountId: string;
@@ -223,6 +234,7 @@ export function sharingInfoForLease(
 ): CodexAccountSharingInfo {
   return {
     leaseId: lease.leaseId,
+    ...(lease.transport ? { transport: lease.transport } : {}),
     transferId: lease.transferId,
     direction: lease.direction,
     state,

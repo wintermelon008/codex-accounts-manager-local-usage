@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-11-codex-accounts-0-1-21-l10-multi-device-usage-refresh",
+      "id": "ann-2026-12-codex-accounts-0-1-21-l11-direct-sharing",
       "type": "feature",
       "priority": 700,
-      "releaseVersion": "0.1.21-l10",
-      "title": "Codex Accounts Manager 0.1.21-l10 — Multi-device usage refresh",
-      "summary": "Per-device usage refresh and status reporting for shared accounts.",
-      "content": "This local release improves shared account usage updates across devices.\n1. Refreshing an account can request fresh usage from each active follower device.\n2. Follower scans run locally and return encrypted results or an explicit failure status.\n3. The Dashboard keeps the previous value and shows each device's refresh time and status.\n4. Local usage refresh remains independent from follower usage refresh.",
+      "releaseVersion": "0.1.21-l11",
+      "title": "Codex Accounts Manager 0.1.21-l11 — Direct account sharing",
+      "summary": "Share accounts and sync credentials and usage over independent device connections.",
+      "content": "Open Account Sharing to exchange a direct invitation or migrate existing Relay friends and renewals. Each pair can share accounts in both directions on one connection. A device can use its own SSH backup if the primary address times out.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": true,
       "pinned": true,
-      "createdAt": "2026-11-06T05:00:00Z",
+      "createdAt": "2026-12-01T12:52:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "Codex Accounts Manager 0.1.21-l10 — 多设备用量刷新",
-          "summary": "为共享账号增加按设备刷新用量和状态显示。",
-          "content": "本地发布版改进了共享账号的跨设备用量更新。\n1. 刷新账号时可以向每台活动从设备请求最新用量。\n2. 从设备在本机执行统计，并返回加密结果或明确的失败状态。\n3. Dashboard 保留上一份有效用量，同时显示各设备的统计时间和刷新状态。\n4. 本机用量刷新与从设备用量刷新保持独立。"
+          "title": "Codex Accounts Manager 0.1.21-l11 — 账号直连共享",
+          "summary": "好友设备可通过独立连接共享账号、续期凭据和用量。",
+          "content": "打开账号共享，可以交换直连邀请，或一键迁移旧 Relay 好友和续期关系。每对设备共用一条连接，双方都可以发起共享。主地址超时后，设备可以切换到自己的 SSH 备用通道。"
         }
       }
     }

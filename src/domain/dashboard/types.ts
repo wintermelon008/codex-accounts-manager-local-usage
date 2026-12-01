@@ -427,6 +427,9 @@ export interface DashboardSharingPeerViewModel {
   userId: string;
   displayName: string;
   note?: string;
+  direct?: boolean;
+  lastSyncAt?: number;
+  lastSyncError?: string;
   relationship: "pending_outgoing" | "trusted";
 }
 
@@ -438,6 +441,7 @@ export interface DashboardSharingRequestViewModel {
 
 export interface DashboardCredentialSyncViewModel {
   syncId: string;
+  transport?: "direct";
   role: "primary" | "follower";
   state: "pending" | "active";
   peerUserId: string;
@@ -450,8 +454,14 @@ export interface DashboardSharingViewModel {
   userId: string;
   displayName: string;
   relayConfigured: boolean;
+  legacyRelayConfigured?: boolean;
+  canMigrateLegacySharing?: boolean;
+  pendingLegacyMigrations?: number;
+  directAddress?: string;
+  suggestedDirectAddress?: string;
   lastSyncAt?: number;
   lastSyncError?: string;
+  legacySyncError?: string;
   peers: DashboardSharingPeerViewModel[];
   pendingRequests: DashboardSharingRequestViewModel[];
   credentialSyncs?: DashboardCredentialSyncViewModel[];
@@ -881,6 +891,11 @@ export interface DashboardActionPayload {
     | "removePeer"
     | "setPeerNote"
     | "configureRelay"
+    | "configureDirect"
+    | "copyDirectInvitation"
+    | "joinDirect"
+    | "migrateLegacySharing"
+    | "migrateSync"
     | "sync"
     | "refreshStatus"
     | "resetIdentity";
