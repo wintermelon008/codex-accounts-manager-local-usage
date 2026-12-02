@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { resolveDashboardTheme } from "../webview-src/dashboard/theme";
+
+const dashboardStyles = fs.readFileSync(path.join(process.cwd(), "media", "webview", "quotaSummary.css"), "utf8");
 
 function classList(...classes: string[]) {
   return {
@@ -22,5 +26,18 @@ describe("resolveDashboardTheme", () => {
   it("falls back to system media only when VS Code classes are unavailable", () => {
     expect(resolveDashboardTheme("auto", classList(), true)).toBe("light");
     expect(resolveDashboardTheme("auto", classList(), false)).toBe("dark");
+  });
+});
+
+describe("dashboard native select theme", () => {
+  it("keeps every dropdown option readable in dark and light themes", () => {
+    expect(dashboardStyles).toContain("select {\n  color-scheme: dark;\n}");
+    expect(dashboardStyles).toContain(
+      "select option,\nselect optgroup {\n  background-color: var(--bg-surface);\n  color: var(--text-primary);\n}"
+    );
+    expect(dashboardStyles).toContain(
+      'html[data-theme="light"] select,\nhtml[data-theme="auto"] body.vscode-light select {\n  color-scheme: light;\n}'
+    );
+    expect(dashboardStyles).not.toContain(".settings-select option {\n  color: #111827;\n}");
   });
 });

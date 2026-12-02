@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import path from "node:path";
 import type { DashboardLanguage } from "../localization/languages";
-import type { DashboardSharingViewModel } from "../domain/dashboard/types";
+import type { DashboardAccountUsageSourceViewModel, DashboardSharingViewModel } from "../domain/dashboard/types";
 import { getPrivateStatePaths, type AccountsRepository } from "../storage";
 import type { SharedFileLease } from "../storage/accountsWriteCoordinator";
 import { createKeyedMutex } from "../utils/concurrency";
@@ -112,13 +112,17 @@ export class DeviceSharingService implements vscode.Disposable {
       }
     }
     const credentialSyncs = new Map((view.credentialSyncs ?? []).map((sync) => [sync.syncId, sync]));
-    const usageSources = new Map((view.accountUsageSources ?? []).map((source) => [source.syncId, source]));
     for (const peerView of directViews) {
       for (const sync of peerView.credentialSyncs ?? []) {
         credentialSyncs.set(sync.syncId, { ...sync, transport: "direct" });
       }
-      for (const source of peerView.accountUsageSources ?? []) {
-        usageSources.set(source.syncId, source);
+    }
+    const usageSources = new Map<string, DashboardAccountUsageSourceViewModel>();
+    for (const sharingView of [view, ...directViews]) {
+      for (const source of sharingView.accountUsageSources ?? []) {
+        const peer = peers.get(source.sourceUserId);
+        const sourceLabel = [peer?.note?.trim(), peer?.displayName].find((label) => label) ?? source.sourceLabel;
+        usageSources.set(JSON.stringify([source.syncId, source.accountId]), { ...source, sourceLabel });
       }
     }
     const directAddress = this.direct?.listenUrl;

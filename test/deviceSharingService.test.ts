@@ -24,6 +24,10 @@ vi.mock(import("../src/auth/tokenRefreshCoordinator"), async (original) => ({
 vi.mock("../src/application/accounts/quota", () => ({
   refreshImportedAccountQuota: vi.fn(async () => ({}))
 }));
+vi.mock(import("../src/services/profile"), async (original) => ({
+  ...await original(),
+  fetchRemoteAccountProfile: vi.fn(async () => undefined)
+}));
 vi.mock(import("../src/storage/aideckCodexStorage"), async (original) => ({
   ...await original(),
   listAideckCodexSharedAccounts: vi.fn(async () => []),
@@ -340,6 +344,36 @@ it("exchanges credentials and independent usage on three pairs while a third dev
   expect(await c.repo.getAccount(loan)).toBeUndefined();
   expect((await b.repo.getAccount(loan))?.sharing).toBeUndefined();
 }, 25_000);
+
+it("uses the current local friend note on every account in a direct usage sync", async () => {
+  const [primary, follower] = await Promise.all([createDevice(), createDevice()]);
+  await primary.service.configureDirect(await availableAddress());
+  await pair(primary, follower);
+
+  const firstAccount = await addAccount(primary, "direct-note-one");
+  const secondAccount = await addAccount(primary, "direct-note-two");
+  await primary.service.startCredentialSyncWithPeer([firstAccount, secondAccount], follower.id);
+  await follower.recordUsage(secondAccount, 21);
+  const sources = () => primary.service.getDashboardView().accountUsageSources ?? [];
+  const secondSource = () => sources().find((source) => source.accountId === secondAccount);
+  await expect.poll(async () => {
+    await follower.service.poll();
+    await primary.service.poll();
+    return secondSource()?.lifetimeTokenUsage?.totalTokens;
+  }).toBe(21);
+
+  await primary.service.setPeerNote(follower.id, "  Desk device  ");
+  expect(secondSource()?.sourceLabel).toBe("Desk device");
+  expect(sources().find((source) => source.accountId === firstAccount)?.sourceLabel).toBe("Desk device");
+
+  await primary.service.setPeerNote(follower.id, "Renamed device");
+  expect(sources().map(({ sourceLabel }) => sourceLabel)).toEqual(["Renamed device", "Renamed device"]);
+
+  await primary.service.setPeerNote(follower.id, " ");
+  const { displayName } = follower.service.getDashboardView();
+  expect(sources().map(({ sourceLabel }) => sourceLabel)).toEqual([displayName, displayName]);
+  expect(secondSource()?.lifetimeTokenUsage?.totalTokens).toBe(21);
+});
 
 it("moves a confirmed existing relationship to direct sharing using the same identity and version", async () => {
   const relay = await openRelay();

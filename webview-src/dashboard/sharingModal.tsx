@@ -12,6 +12,11 @@ import { ModalShell } from "./primitives";
 type SharingAction = (action: DashboardActionName, accountId?: string, payload?: DashboardActionPayload) => void;
 type PeerNoteDraft = { text: string; submitted?: string };
 
+function getPeerDisplayLabel(peer: DashboardSharingPeerViewModel): string {
+  const note = peer.note?.trim();
+  return note ? note : peer.displayName;
+}
+
 export function SharingModal(props: {
   open: boolean;
   lang: DashboardLanguage;
@@ -208,23 +213,7 @@ export function SharingModal(props: {
               >
                 {localized("复制直连邀请", "複製直連邀請", "Copy invitation")}
               </button>
-              {props.sharing.canMigrateLegacySharing ? (
-                <button
-                  class="modal-secondary-btn"
-                  type="button"
-                  disabled={props.pending}
-                  onClick={() => props.onAction("manageSharing", undefined, { sharingOperation: "migrateLegacySharing" })}
-                >
-                  {localized("一键迁移旧 Relay", "一鍵遷移舊 Relay", "Migrate legacy sharing")}
-                </button>
-              ) : null}
             </div>
-            {props.sharing.pendingLegacyMigrations ? (
-              <div class="modal-note" role="status">
-                {localized("等待设备连接或续期确认", "等待裝置連線或續期確認", "Waiting for peer connections or renewal confirmation")}
-                {` (${props.sharing.pendingLegacyMigrations})`}
-              </div>
-            ) : null}
             <form class="sharing-add-form" onSubmit={submitDirectInvitation}>
               <input
                 class="modal-input"
@@ -346,7 +335,7 @@ export function SharingModal(props: {
                       .filter((peer) => peer.relationship === "trusted")
                       .map((peer) => (
                         <option key={peer.userId} value={peer.userId}>
-                          {peer.note?.trim() || peer.displayName} · {peer.userId}
+                          {getPeerDisplayLabel(peer)} · {peer.userId}
                         </option>
                       ))}
                   </select>
@@ -459,35 +448,6 @@ export function SharingModal(props: {
             </section>
           ) : null}
 
-          {props.sharing.legacyRelayConfigured ? (
-          <section class="sharing-panel-section">
-            <div class="sharing-section-title">{localized("旧 Relay 好友", "舊 Relay 好友", "Legacy Relay friends")}</div>
-            {props.sharing.legacySyncError ? (
-              <div class="sharing-sync-status has-error">{props.sharing.legacySyncError}</div>
-            ) : null}
-            <form class="sharing-add-form" onSubmit={submitPeer}>
-              <input
-                class="modal-input"
-                type="text"
-                value={peerId}
-                placeholder={localized("输入对方共享 ID", "輸入對方共享 ID", "Enter the other user's sharing ID")}
-                onInput={(event) => setPeerId(event.currentTarget.value)}
-              />
-              <button class="modal-primary-btn" type="submit" disabled={!peerId.trim() || props.pending}>
-                {localized("发送请求", "傳送請求", "Send request")}
-              </button>
-            </form>
-            <button
-              class="modal-secondary-btn"
-              type="button"
-              disabled={props.pending}
-              onClick={() => props.onAction("manageSharing", undefined, { sharingOperation: "configureRelay" })}
-            >
-              {localized("配置旧 Relay", "配置舊 Relay", "Configure legacy Relay")}
-            </button>
-          </section>
-          ) : null}
-
           <section class="sharing-panel-section">
             <div class="sharing-section-title">{localized("好友备注", "好友備註", "Friend notes")}</div>
             {props.sharing.peers.length === 0 ? (
@@ -497,7 +457,7 @@ export function SharingModal(props: {
                 {props.sharing.peers.map((peer) => (
                   <div class="sharing-peer-row" key={peer.userId}>
                     <div class="sharing-peer-copy">
-                      <strong>{peer.displayName}</strong>
+                      <strong>{getPeerDisplayLabel(peer)}</strong>
                       <code>{peer.userId}</code>
                       {peer.relationship === "pending_outgoing" ? (
                         <span class="sharing-peer-state">
@@ -550,6 +510,55 @@ export function SharingModal(props: {
               </div>
             )}
           </section>
+
+          {props.sharing.legacyRelayConfigured ? (
+            <details class="sharing-panel-section modal-disclosure sharing-legacy-section">
+              <summary class="sharing-section-title">
+                {localized("旧 Relay 好友", "舊 Relay 好友", "Legacy Relay friends")}
+              </summary>
+              <div class="sharing-legacy-body">
+                {props.sharing.canMigrateLegacySharing ? (
+                  <button
+                    class="modal-secondary-btn"
+                    type="button"
+                    disabled={props.pending}
+                    onClick={() => props.onAction("manageSharing", undefined, { sharingOperation: "migrateLegacySharing" })}
+                  >
+                    {localized("一键迁移旧 Relay", "一鍵遷移舊 Relay", "Migrate legacy sharing")}
+                  </button>
+                ) : null}
+                {props.sharing.pendingLegacyMigrations ? (
+                  <div class="modal-note" role="status">
+                    {localized("等待设备连接或续期确认", "等待裝置連線或續期確認", "Waiting for peer connections or renewal confirmation")}
+                    {` (${props.sharing.pendingLegacyMigrations})`}
+                  </div>
+                ) : null}
+                {props.sharing.legacySyncError ? (
+                  <div class="sharing-sync-status has-error">{props.sharing.legacySyncError}</div>
+                ) : null}
+                <form class="sharing-add-form" onSubmit={submitPeer}>
+                  <input
+                    class="modal-input"
+                    type="text"
+                    value={peerId}
+                    placeholder={localized("输入对方共享 ID", "輸入對方共享 ID", "Enter the other user's sharing ID")}
+                    onInput={(event) => setPeerId(event.currentTarget.value)}
+                  />
+                  <button class="modal-primary-btn" type="submit" disabled={!peerId.trim() || props.pending}>
+                    {localized("发送请求", "傳送請求", "Send request")}
+                  </button>
+                </form>
+                <button
+                  class="modal-secondary-btn"
+                  type="button"
+                  disabled={props.pending}
+                  onClick={() => props.onAction("manageSharing", undefined, { sharingOperation: "configureRelay" })}
+                >
+                  {localized("配置旧 Relay", "配置舊 Relay", "Configure legacy Relay")}
+                </button>
+              </div>
+            </details>
+          ) : null}
         </div>
       )}
     </ModalShell>

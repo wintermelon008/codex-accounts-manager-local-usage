@@ -122,6 +122,21 @@ describe("estimateStandardApiCost", () => {
     expect(price.amountUsd).toBeCloseTo(1.6276, 8);
   });
 
+  it("prices Codex Auto Review at zero without marking its tokens unpriced", () => {
+    const price = estimateStandardApiCost([
+      modelUsage("codex-auto-review", {
+        inputTokens: 1_000_000,
+        cachedInputTokens: 500_000,
+        outputTokens: 1_000_000,
+        totalTokens: 2_000_000
+      })
+    ]);
+
+    expect(price.amountUsd).toBe(0);
+    expect(price.pricedTokens).toBe(2_000_000);
+    expect(price.unpricedTokens).toBe(0);
+  });
+
   it("covers the current flagship and legacy model rows", () => {
     const price = estimateStandardApiCost([
       modelUsage("gpt-6", { inputTokens: 1_000_000, outputTokens: 1_000_000, totalTokens: 2_000_000 }),

@@ -72,6 +72,7 @@ describe("local usage dashboard placement and responsive guards", () => {
     expect(stylesheet).toContain(".local-usage-chart-track");
     expect(stylesheet).toContain("align-self: stretch");
     expect(stylesheet).toContain(".local-usage-range-btn");
+    expect(stylesheet).toContain(".local-usage-header {\n  align-items: flex-start;\n}");
     expect(stylesheet).toContain("grid-template-columns: repeat(5, minmax(0, 1fr))");
 
     const localUsageStyles = stylesheet.slice(

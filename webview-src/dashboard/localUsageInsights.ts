@@ -62,6 +62,11 @@ type ZonedDateTimeParts = {
 // adding their token prices here would report a false amount for audio or image usage.
 const API_RATE_CARDS: Array<{ matches: (model: string) => boolean; rates: ApiRateCard }> = [
   {
+    // Manager display override: Codex's internal auto-review usage is shown at zero cost.
+    matches: (model) => model === "codex-auto-review",
+    rates: { inputPerMillionUsd: 0, cachedInputPerMillionUsd: 0, outputPerMillionUsd: 0 }
+  },
+  {
     matches: (model) => model === "gpt-6.2-astra" || model.startsWith("gpt-6.2-astra-"),
     rates: { inputPerMillionUsd: 8, cachedInputPerMillionUsd: 0.4, outputPerMillionUsd: 40 }
   },

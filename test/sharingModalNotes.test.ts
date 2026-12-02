@@ -60,7 +60,8 @@ function renderNotes(notes: string[]) {
   }
   draw();
   hooks.flushEffects();
-  return findNodes(draw(), (node) => node.props.class === "sharing-note-row").map((row) => {
+  return findNodes(draw(), (node) => node.props.class === "sharing-peer-row").map((row) => {
+    const label = findNodes(row, (node) => node.type === "strong")[0]!.props.children;
     const input = findNodes(row, (node) => node.type === "input")[0]!.props as {
       value: string;
       onInput: (event: { currentTarget: { value: string } }) => void;
@@ -68,7 +69,7 @@ function renderNotes(notes: string[]) {
     const save = findNodes(row, (node) => node.type === "button" && node.props.children === "保存")[0]!.props as {
       onClick: () => void;
     };
-    return { value: input.value, edit: (value: string) => input.onInput({ currentTarget: { value } }), save: save.onClick };
+    return { label, value: input.value, edit: (value: string) => input.onInput({ currentTarget: { value } }), save: save.onClick };
   });
 }
 
@@ -81,6 +82,7 @@ it("keeps an edited note across peer snapshots while refreshing untouched notes"
   renderNotes(["old U280", "old Vserver"])[0]!.edit("typing a name");
   const fields = renderNotes(["old U280", "updated Vserver"]);
   expect(fields.map((field) => field.value)).toEqual(["typing a name", "updated Vserver"]);
+  expect(fields.map((field) => field.label)).toEqual(["old U280", "updated Vserver"]);
   fields[0]!.edit("");
   expect(renderNotes(["old U280", "updated Vserver"])[0]!.value).toBe("");
 });
@@ -92,8 +94,9 @@ it("keeps a draft until the save is reflected in the snapshot", () => {
     sharingOperation: "setPeerNote", sharingUserId: "peer-0", sharingNote: "  new name  "
   });
   expect(renderNotes(["old note"])[0]!.value).toBe("  new name  ");
-  expect(renderNotes(["new name"])[0]!.value).toBe("new name");
+  expect(renderNotes(["new name"])[0]).toMatchObject({ label: "new name", value: "new name" });
   expect(renderNotes(["later update"])[0]!.value).toBe("later update");
+  expect(renderNotes([""])[0]!.label).toBe("Peer 0");
 });
 
 it("preserves newer typing when an older save finally arrives", () => {

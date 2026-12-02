@@ -2,6 +2,23 @@ body {
   padding: 0;
 }
 
+/* Native dropdown popups need an explicit palette because their menu is
+ * rendered outside the surrounding element's background. */
+select {
+  color-scheme: dark;
+}
+
+select option,
+select optgroup {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+html[data-theme="light"] select,
+html[data-theme="auto"] body.vscode-light select {
+  color-scheme: light;
+}
+
 html[data-theme="light"] body,
 html[data-theme="auto"] body.vscode-light {
   background: var(--bg-base);
@@ -4774,9 +4791,6 @@ html[data-theme="auto"] body.vscode-light .wakeup-form textarea {
   border-color: var(--border-accent);
   box-shadow: 0 0 0 1px rgba(56, 139, 253, 0.16) inset;
 }
-.settings-select option {
-  color: #111827;
-}
 html[data-theme="light"] .settings-modal,
 html[data-theme="auto"] body.vscode-light .settings-modal {
   border-color: var(--border-default);
@@ -5193,7 +5207,7 @@ html[data-theme="auto"] body.vscode-light .settings-inline-toggle-thumb {
   padding-top: 6px;
 }
 .local-usage-header {
-  align-items: center;
+  align-items: flex-start;
 }
 .local-usage-title-row {
   display: flex;
@@ -5799,6 +5813,41 @@ html[data-theme="auto"] body.vscode-light {
   border: 1px solid var(--border-default);
   border-radius: 12px;
   background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
+}
+.sharing-legacy-section {
+  padding: 0;
+  overflow: hidden;
+}
+.sharing-legacy-section > summary {
+  padding: 11px;
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sharing-legacy-section > summary::-webkit-details-marker {
+  display: none;
+}
+.sharing-legacy-section > summary::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+  opacity: 0.82;
+  transition: transform 140ms ease;
+}
+.sharing-legacy-section[open] > summary::after {
+  transform: rotate(225deg);
+}
+.sharing-legacy-body {
+  display: grid;
+  gap: 8px;
+  padding: 0 11px 11px;
 }
 .sharing-section-title {
   color: var(--text-primary);
