@@ -11,16 +11,23 @@ import { isRetryableDashboardAction, type AppState } from "./state";
 
 export function useDashboardActions(state: AppState, dispatch: AppDispatch) {
   const actionTimeoutsRef = useRef<Map<string, number>>(new Map());
-
+  const accounts = state.snapshot?.accounts;
+  const now = state.now;
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    let nextTick = now + 30_000;
+    for (const account of accounts ?? []) {
+      for (const source of account.tokenUsageSources ?? []) {
+        const expiry = source.refreshExpiresAt;
+        if (source.refreshStatus === "pending" && expiry !== undefined && expiry > now) {
+          nextTick = Math.min(nextTick, expiry);
+        }
+      }
+    }
+    const timer = window.setTimeout(() => {
       dispatch({ type: "tick", now: Date.now() });
-    }, 30_000);
-
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [dispatch]);
+    }, Math.max(0, nextTick - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [accounts, dispatch, now]);
 
   useEffect(() => {
     const activeRequestIds = new Set(state.pendingActions.map((request) => request.requestId));

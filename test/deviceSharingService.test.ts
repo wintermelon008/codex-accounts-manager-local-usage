@@ -392,12 +392,17 @@ it("moves a confirmed existing relationship to direct sharing using the same ide
     await a.service.startCredentialSyncWithPeer([accountId], b.id);
     await b.service.poll();
     expect(await b.repo.getTokens(accountId)).toBeDefined();
+    const usageSourceLabel = () => a.service.getDashboardView().accountUsageSources
+      ?.find((source) => source.accountId === accountId)?.sourceLabel;
+    const originalName = b.service.getDashboardView().displayName;
+    expect(usageSourceLabel()).toBe("legacy nickname");
 
     await a.service.configureDirect(await availableAddress());
     await pair(a, b);
     expect(a.service.getDashboardView().peers.find((peer) => peer.userId === b.id)?.note).toBe("legacy nickname");
     await a.service.setPeerNote(b.id, " ");
     expect(a.service.getDashboardView().peers.find((peer) => peer.userId === b.id)?.note).toBe("");
+    expect(usageSourceLabel()).toBe(originalName);
     const sync = a.service.getDashboardView().credentialSyncs![0]!;
     await a.service.migrateSync(sync.syncId);
     await b.service.poll();
@@ -408,6 +413,10 @@ it("moves a confirmed existing relationship to direct sharing using the same ide
       expect.objectContaining({ syncId: sync.syncId, version: 1, transport: "direct" })
     ]);
     expect((await b.repo.getAccount(accountId))?.credentialSync?.transport).toBe("direct");
+    await a.service.setPeerNote(b.id, "direct nickname");
+    expect(usageSourceLabel()).toBe("direct nickname");
+    await a.service.setPeerNote(b.id, "");
+    expect(usageSourceLabel()).toBe(originalName);
 
     relayUrl = "";
     await a.repo.updateTokens(accountId, credentials("migrated-primary", 2));

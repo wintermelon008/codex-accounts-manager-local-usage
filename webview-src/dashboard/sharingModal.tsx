@@ -457,7 +457,7 @@ export function SharingModal(props: {
                 {props.sharing.peers.map((peer) => (
                   <div class="sharing-peer-row" key={peer.userId}>
                     <div class="sharing-peer-copy">
-                      <strong>{getPeerDisplayLabel(peer)}</strong>
+                      <strong title={peer.note?.trim() || undefined}>{getPeerDisplayLabel(peer)}</strong>
                       <code>{peer.userId}</code>
                       {peer.relationship === "pending_outgoing" ? (
                         <span class="sharing-peer-state">

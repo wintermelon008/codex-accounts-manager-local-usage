@@ -1178,6 +1178,65 @@ describe("scanLocalUsageSessions", () => {
 });
 
 describe("LocalUsageAnalyticsService", () => {
+  it("uses both native scope identifiers and gives the runtime journal precedence", async () => {
+    const root = await createTempDirectory();
+    const sessionsPath = path.join(root, "sessions");
+    const usageAttributionDirectory = path.join(root, "attribution");
+    const first = { id: "first", userId: "alice", accountId: "workspace" };
+    const second = { id: "second", userId: "bob", accountId: "workspace" };
+    const duplicate = { id: "duplicate", userId: "eve", accountId: "workspace" };
+    const resetAt = Math.floor(NOW / 1_000) + 300;
+    const timestamp = new Date(NOW - 1_000).toISOString();
+    const usage = { inputTokens: 42, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 42 };
+    const event = cumulativeTokenCountEvent(timestamp, usage, usage, {
+      primary: { resets_at: resetAt, window_minutes: 300 }
+    });
+    const write = (id: string, extra: Record<string, unknown> = {}) => writeSession(sessionsPath, id + ".jsonl", [
+      { type: "session_meta", payload: {
+        id, model_provider: "openai", account_scoped: true,
+        creator_user_id: first.userId, creator_account_id: first.accountId, ...extra
+      } },
+      event
+    ]);
+    await Promise.all([
+      write("first"),
+      write("second", { creator_user_id: second.userId }),
+      write("legacy", { account_scoped: undefined, creator_user_id: undefined }),
+      write("other-provider", { model_provider: "custom" }),
+      write("other-workspace", { creator_account_id: "different" }),
+      write("ambiguous", { creator_user_id: duplicate.userId }),
+      write("runtime"),
+      write("before-runtime"),
+      writeUsageAttribution(usageAttributionDirectory, [
+        { v: 1, t: NOW - 2_000, th: "runtime", a: second.id },
+        { v: 1, t: NOW, th: "before-runtime", a: second.id }
+      ])
+    ]);
+
+    const { localUsage, accountTokenUsage } = await scanLocalUsageAndAccountTokenUsage({
+      sessionsPath, usageAttributionDirectory, now: NOW, timeZone: TIME_ZONE, periodDays: 4,
+      sessionAccounts: [first, second, duplicate, { ...duplicate, id: "another-eve" }]
+    });
+    expect(localUsage.total.totalTokens).toBe(8 * 42);
+    expect(accountTokenUsage.windowsByAccount).toEqual({
+      first: [expect.objectContaining({ totalTokens: 42 })],
+      second: [expect.objectContaining({ totalTokens: 84 })]
+    });
+  });
+
+  it("returns a completed empty snapshot when there are no attributable sessions", async () => {
+    const root = await createTempDirectory();
+    const service = new LocalUsageAnalyticsService({
+      globalStoragePath: root,
+      sessionsPath: path.join(root, "sessions"),
+      now: () => NOW,
+      timeZone: TIME_ZONE
+    });
+    await expect(service.refreshAccountTokenUsage(1_000)).resolves.toMatchObject({
+      status: "unavailable", calculatedAt: NOW, windowsByAccount: {}
+    });
+  });
+
   it("limits a peer request to recent usage and retains the cache if its scan fails", async () => {
     const root = await createTempDirectory();
     let now = NOW;

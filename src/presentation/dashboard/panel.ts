@@ -422,6 +422,7 @@ class DashboardPanelController {
   private getUsageAnalytics(): LocalUsageAnalyticsService {
     this.usageAnalytics ??= new LocalUsageAnalyticsService({
       globalStoragePath: getPrivateStatePaths(this.context).root,
+      listAccounts: () => this.repo.listAccounts(),
       // Keep the Dashboard read-only at startup. The local session scan can
       // cover hundreds of megabytes and is intentionally user-triggered.
       backgroundRefreshEnabled: false

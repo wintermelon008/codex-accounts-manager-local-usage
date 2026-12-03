@@ -3,6 +3,7 @@ import { createReadStream, promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import type { CodexAccountRecord } from "../core/types";
 import type {
   DashboardAccountLifetimeTokenUsageViewModel,
   DashboardLocalUsageBucketModelViewModel,
@@ -112,7 +113,10 @@ export async function readCachedAccountTokenUsage(
 
 export type LocalUsageCombinedScanInput = LocalUsageScanInput & {
   usageAttributionDirectory: string;
+  sessionAccounts?: readonly SessionUsageAccount[];
 };
+
+type SessionUsageAccount = Pick<CodexAccountRecord, "id" | "userId" | "accountId">;
 
 export type LocalUsageCombinedScanner = (input: LocalUsageCombinedScanInput) => Promise<LocalUsageSnapshots>;
 
@@ -125,6 +129,7 @@ export type LocalUsageAnalyticsOptions = {
   scanner?: LocalUsageScanner;
   combinedScanner?: LocalUsageCombinedScanner;
   usageAttributionDirectory?: string;
+  listAccounts?: () => Promise<readonly SessionUsageAccount[]>;
   backgroundRefreshEnabled?: boolean;
   enabledRanges?: DashboardLocalUsageRange[];
 };
@@ -257,7 +262,7 @@ export class LocalUsageAnalyticsService {
     }
     try {
       const { accountTokenUsage: scanned } = await this.scanUsage(LOCAL_USAGE_SHORT_PERIOD_DAYS);
-      if (scanned.status !== "ready" || scanned.calculatedAt === undefined) {
+      if (scanned.status === "loading" || scanned.calculatedAt === undefined) {
         throw new Error("Fresh account usage is unavailable");
       }
       await this.syncAccountTokenUsageFromCache();
@@ -430,14 +435,16 @@ export class LocalUsageAnalyticsService {
     }
   }
 
-  private scanUsage(periodDays: number): Promise<LocalUsageSnapshots> {
+  private async scanUsage(periodDays: number): Promise<LocalUsageSnapshots> {
+    const sessionAccounts = process.platform === "win32" ? await this.options.listAccounts?.() : undefined;
     return this.combinedScanner({
       sessionsPath: this.sessionsPath,
       periodDays,
       shortPeriodDays: LOCAL_USAGE_SHORT_PERIOD_DAYS,
       timeZone: this.timeZone,
       now: this.now(),
-      usageAttributionDirectory: this.usageAttributionDirectory
+      usageAttributionDirectory: this.usageAttributionDirectory,
+      sessionAccounts
     });
   }
 
@@ -574,18 +581,19 @@ export async function scanLocalUsageAndAccountTokenUsage(
   input: LocalUsageCombinedScanInput
 ): Promise<LocalUsageSnapshots> {
   const attribution = await readUsageAttributionIndex(input.usageAttributionDirectory);
-  return scanLocalUsageSessionsInternal(input, attribution);
+  return scanLocalUsageSessionsInternal(input, attribution, indexSessionUsageAccounts(input.sessionAccounts ?? []));
 }
 
 async function scanLocalUsageSessionsInternal(
   input: LocalUsageScanInput,
-  attribution: UsageAttributionIndex
+  attribution: UsageAttributionIndex,
+  sessionAccounts?: ReadonlyMap<string, string | null>
 ): Promise<LocalUsageSnapshots> {
   const shortPeriodDays = Math.max(1, Math.floor(input.shortPeriodDays ?? LOCAL_USAGE_SHORT_PERIOD_DAYS));
   const empty = createEmptySnapshot("unavailable", input.periodDays, input.timeZone, input.now, shortPeriodDays);
   const accountUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
   const accountLifetimeUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
-  const tracksAccountUsage = attribution.recordCount > 0;
+  const tracksAccountUsage = attribution.recordCount > 0 || Boolean(sessionAccounts?.size);
   const sessionRoots = getSessionRoots(input.sessionsPath);
   if (!(await hasDirectory(sessionRoots))) {
     return {
@@ -633,6 +641,7 @@ async function scanLocalUsageSessionsInternal(
     let currentModel = UNKNOWN_MODEL;
     let fileHasLocalUsage = false;
     let firstSessionMetaSeen = false;
+    let sessionAccountId: string | undefined;
     let shouldCountUsage = true;
     let isSpawnedSubagent = false;
     let sawTaskStarted = false;
@@ -733,6 +742,11 @@ async function scanLocalUsageSessionsInternal(
             for (const threadId of readSessionThreadIds(payload)) {
               sessionThreadIds.add(threadId);
             }
+            // A runtime journal tracks account changes within a thread. Use
+            // the session creator only for threads that have no such journal.
+            if (sessionAccounts?.size && ![...sessionThreadIds].some((id) => attribution.byThread.has(id))) {
+              sessionAccountId = resolveSessionUsageAccount(payload, sessionAccounts);
+            }
             isSpawnedSubagent = isSpawnedSubagentSession(payload);
             shouldCountUsage = !isSpawnedSubagent;
             if (isSpawnedSubagent) {
@@ -807,7 +821,7 @@ async function scanLocalUsageSessionsInternal(
           usage,
           timestamp,
           model,
-          attributionAccountId: attributionRecord?.a,
+          attributionAccountId: attributionRecord?.a ?? sessionAccountId,
           quotaWindows,
           primaryQuotaWindow: selectPrimaryQuotaWindow(quotaWindows),
           afterSubagentBoundary: subagentUsageBoundaryReached
@@ -1348,6 +1362,31 @@ function readSessionThreadIds(payload: Record<string, unknown>): string[] {
     }
   }
   return [...ids];
+}
+
+function indexSessionUsageAccounts(accounts: readonly SessionUsageAccount[]): Map<string, string | null> {
+  const identities = new Map<string, string | null>();
+  for (const { id, userId, accountId } of accounts) {
+    if (!userId || !accountId) {
+      continue;
+    }
+    const key = JSON.stringify([userId, accountId]);
+    const previous = identities.get(key);
+    identities.set(key, previous === undefined || previous === id ? id : null);
+  }
+  return identities;
+}
+
+function resolveSessionUsageAccount(
+  meta: Record<string, unknown>,
+  accounts: ReadonlyMap<string, string | null>
+): string | undefined {
+  if (meta["account_scoped"] !== true || meta["model_provider"] !== "openai") {
+    return undefined;
+  }
+  const userId = readBoundedString(meta["creator_user_id"], MAX_USAGE_ATTRIBUTION_THREAD_ID_LENGTH);
+  const accountId = readBoundedString(meta["creator_account_id"], MAX_USAGE_ATTRIBUTION_THREAD_ID_LENGTH);
+  return userId && accountId ? accounts.get(JSON.stringify([userId, accountId])) ?? undefined : undefined;
 }
 
 function findUsageAttribution(

@@ -147,7 +147,10 @@ export class DeviceSharingService implements vscode.Disposable {
       usageReadPending: view.usageReadPending === true || directViews.some((peer) => peer.usageReadPending),
       usageReadLastAt: Math.max(view.usageReadLastAt ?? 0, ...directViews.map((peer) => peer.usageReadLastAt ?? 0)) || undefined,
       usageReadError: directViews.find((peer) => peer.usageReadError)?.usageReadError ?? view.usageReadError,
-      accountUsageSources: [...usageSources.values()]
+      accountUsageSources: [...usageSources.values()].map((source) => {
+        const peer = peers.get(source.sourceUserId);
+        return { ...source, sourceLabel: peer?.note?.trim() || peer?.displayName || source.sourceLabel };
+      })
     };
   }
 

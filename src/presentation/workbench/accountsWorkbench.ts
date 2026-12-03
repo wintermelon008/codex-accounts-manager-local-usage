@@ -278,6 +278,7 @@ export class AccountsWorkbench {
       },
       usage: new LocalUsageAnalyticsService({
         globalStoragePath: this.privateStatePaths.root,
+        listAccounts: () => this.repo.listAccounts(),
         backgroundRefreshEnabled: true
       }),
       sessionHub: this.sessionHub,

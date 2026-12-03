@@ -348,7 +348,7 @@ async function runDashboardAction(
       if (!account) {
         throw new Error("请选择要刷新从设备用量的账号");
       }
-      await ctx.accountSharing.refreshRemoteAccountUsage(account.id, payload?.sharingSyncId);
+      await ctx.accountSharing.refreshRemoteAccountUsage(account.id, payload?.sharingSyncId).catch(logFollowerUsageRefreshFailure);
       return undefined;
     case "repairRuntime": {
       const lockCleanup = await clearStaleCodexSessionLocks();
@@ -473,9 +473,7 @@ async function runDashboardAction(
     case "refresh":
       if (account) {
         if (payload?.refreshFollowerUsage === true && ctx.accountSharing?.isEnabled()) {
-          void ctx.accountSharing.refreshRemoteAccountUsage(account.id).catch((error: unknown) => {
-            console.warn("[codexAccounts] follower usage refresh failed", toFailureMessage(error));
-          });
+          void ctx.accountSharing.refreshRemoteAccountUsage(account.id).catch(logFollowerUsageRefreshFailure);
         }
         await vscode.commands.executeCommand("codexAccounts.refreshQuota", account);
       }
@@ -713,6 +711,10 @@ function requireDashboardIntegrationPayload(
     throw new Error("The requested Manager integration action is incomplete");
   }
   return value;
+}
+
+function logFollowerUsageRefreshFailure(error: unknown): void {
+  console.warn("[codexAccounts] follower usage refresh failed", toFailureMessage(error));
 }
 
 async function handleShareTokens(

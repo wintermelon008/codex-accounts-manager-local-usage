@@ -360,7 +360,7 @@ export function SavedAccountCard(props: {
                     title={formatAccountTokenUsageSourceTitle(source, props.lang)}
                   >
                     <div class="saved-token-usage-source-info">
-                      <span class="saved-token-usage-source-label">{source.sourceLabel}</span>
+                      <span class="saved-token-usage-source-label" title={source.sourceLabel}>{source.sourceLabel}</span>
                       {calculatedAt ? (
                         <span class="saved-token-usage-source-time" title={copy.localUsageUpdated}>
                           {calculatedAt}

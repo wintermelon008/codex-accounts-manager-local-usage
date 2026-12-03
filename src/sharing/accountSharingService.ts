@@ -74,6 +74,7 @@ const SHARING_KEYS_SECRET = "codexAccounts.accountSharing.keys.v1";
 const SHARING_RELAY_TOKEN_SECRET = "codexAccounts.accountSharing.relayToken.v1";
 const SHARING_LOCAL_STATE_VERSION = 1;
 export const SHARING_POLL_INTERVAL_MS = 10_000;
+const ACCOUNT_USAGE_REFRESH_WAIT_MS = 60_000;
 const SHARING_HANDSHAKE_TIMEOUT_MS = 60_000;
 const DIRECT_MIGRATION_MESSAGE_LIFETIME_MS = 30 * 60_000;
 const MAX_PROCESSED_TRANSFERS = 512;
@@ -151,6 +152,7 @@ export class AccountSharingService implements vscode.Disposable {
   private accountUsageLastError: string | undefined;
   private readonly usageAnalytics: Pick<LocalUsageAnalyticsService, "refreshAccountTokenUsage">;
   private readonly accountUsageRefreshResults = new Map<string, AccountUsageRefreshResult>();
+  private readonly accountUsageSubmissions = new Map<string, { expiresAt: number }>();
   private readonly accountUsageRefreshResponses = new Map<string, { body: string; expiresAt: number }>();
   private readonly accountUsagePublishedRevisions = new Map<string, { revision: number; publishedAt: number }>();
   private readonly accountUsagePublishInFlight = new Map<string, Promise<void>>();
@@ -177,6 +179,7 @@ export class AccountSharingService implements vscode.Disposable {
       options.usageAnalytics ??
       new LocalUsageAnalyticsService({
         globalStoragePath: getPrivateStatePaths(context).root,
+        listAccounts: () => repo.listAccounts(),
         backgroundRefreshEnabled: false,
         now: options.now
       });
@@ -464,6 +467,11 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async sendUsageRefreshRequests(syncIds: readonly string[]): Promise<void> {
+    const submission = { expiresAt: this.now() + ACCOUNT_USAGE_REFRESH_WAIT_MS };
+    for (const id of syncIds) {
+      this.accountUsageSubmissions.set(id, submission);
+    }
+    this.onChanged();
     await this.ensureRelayRegistration();
     const response = await this.request<{ requests: AccountUsageReadRequest[] }>("/v1/sharing/usage-requests", {
       method: "POST",
@@ -474,6 +482,9 @@ export class AccountSharingService implements vscode.Disposable {
       throw new Error("当前共享 Relay 不支持从设备用量刷新");
     }
     for (const request of requests) {
+      if (this.accountUsageSubmissions.get(request.syncId) === submission) {
+        this.accountUsageSubmissions.delete(request.syncId);
+      }
       const result = this.accountUsageRefreshResults.get(request.syncId);
       const previous = this.accountUsageState.pendingRequests.find(
         (entry) => entry.refresh && entry.syncId === request.syncId
@@ -496,7 +507,7 @@ export class AccountSharingService implements vscode.Disposable {
         syncId: request.syncId,
         refresh: true,
         createdAt: request.createdAt,
-        expiresAt: request.expiresAt
+        expiresAt: previous?.requestId === request.id ? previous.expiresAt : submission.expiresAt
       });
     }
     this.accountUsageLastError = undefined;
@@ -507,6 +518,7 @@ export class AccountSharingService implements vscode.Disposable {
   getDashboardView(): DashboardSharingViewModel {
     this.assertInitialized();
     this.assertEnabled();
+    const now = this.now();
     return {
       userId: this.state!.profile.userId,
       displayName: this.state!.profile.displayName,
@@ -535,8 +547,9 @@ export class AccountSharingService implements vscode.Disposable {
       usageReadAvailable:
         Boolean(this.options.direct || this.getRelayUrl()) &&
         this.activeCredentialSyncs().some((sync) => sync.role === "primary" && sync.state === "active"),
-      usageReadPending: this.accountUsageState.pendingRequests.length > 0 ||
-        Boolean(this.accountUsageState.queuedRefreshSyncIds?.length),
+      usageReadPending: Boolean(this.accountUsageState.queuedRefreshSyncIds?.length) ||
+        this.accountUsageState.pendingRequests.some((request) => request.expiresAt > now) ||
+        [...this.accountUsageSubmissions.values()].some((submission) => submission.expiresAt > now),
       usageReadLastAt:
         this.accountUsageState.sources.reduce((latest, source) => Math.max(latest, source.receivedAt), 0) || undefined,
       usageReadError: this.accountUsageLastError,
@@ -678,6 +691,7 @@ export class AccountSharingService implements vscode.Disposable {
     for (const sync of this.state!.credentialSyncs) {
       if (sync.peerUserId === userId) {
         this.accountUsageRefreshResults.delete(sync.syncId);
+        this.accountUsageSubmissions.delete(sync.syncId);
       }
     }
     this.accountUsageState.pendingRequests = this.accountUsageState.pendingRequests.filter(
@@ -771,6 +785,7 @@ export class AccountSharingService implements vscode.Disposable {
     this.migratedSyncIds.clear();
     this.accountUsageState = createEmptyAccountUsageState();
     this.accountUsageRefreshResults.clear();
+    this.accountUsageSubmissions.clear();
     this.accountUsageRefreshResponses.clear();
     await this.persistState();
     await this.persistAccountUsageState();
@@ -1922,8 +1937,16 @@ export class AccountSharingService implements vscode.Disposable {
         .find((label) => label) ?? sync.peerUserId;
       const pending = pendingBySyncId.get(sync.syncId);
       const result = this.accountUsageRefreshResults.get(sync.syncId);
+      const submission = this.accountUsageSubmissions.get(sync.syncId);
       const refreshPending = pending && (!result || pending.createdAt >= result.createdAt);
       const queuedRefresh = this.accountUsageState.queuedRefreshSyncIds?.includes(sync.syncId);
+      const refreshExpiresAt = queuedRefresh ? undefined : refreshPending ? pending.expiresAt : submission?.expiresAt;
+      let refreshStatus: DashboardAccountUsageSourceViewModel["refreshStatus"] = result?.status;
+      if (queuedRefresh) {
+        refreshStatus = "pending";
+      } else if (refreshExpiresAt !== undefined) {
+        refreshStatus = refreshExpiresAt > now ? "pending" : "timedOut";
+      }
       return sync.accountIds.map((accountId): DashboardAccountUsageSourceViewModel => {
         const account = source?.accounts.find((entry) => entry.accountId === accountId);
         return {
@@ -1934,8 +1957,8 @@ export class AccountSharingService implements vscode.Disposable {
           sourceRole: "follower",
           calculatedAt: source?.calculatedAt,
           receivedAt: source?.receivedAt,
-          refreshStatus: refreshPending || queuedRefresh ? "pending" : result?.status,
-          refreshExpiresAt: refreshPending && !queuedRefresh ? pending.expiresAt : undefined,
+          refreshStatus,
+          refreshExpiresAt,
           stale: source?.calculatedAt === undefined || now - source.calculatedAt > 30 * 60 * 1_000,
           tokenUsage: account?.tokenUsage,
           lifetimeTokenUsage: account?.lifetimeTokenUsage
@@ -2261,6 +2284,7 @@ export class AccountSharingService implements vscode.Disposable {
     await this.persistState();
     this.accountUsageState.sources = this.accountUsageState.sources.filter((source) => source.syncId !== sync.syncId);
     this.accountUsageRefreshResults.delete(sync.syncId);
+    this.accountUsageSubmissions.delete(sync.syncId);
     this.accountUsageState.pendingRequests = this.accountUsageState.pendingRequests.filter(
       (request) => request.syncId !== sync.syncId
     );

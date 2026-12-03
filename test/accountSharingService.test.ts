@@ -20,7 +20,7 @@ vi.mock("../src/auth/tokenRefreshCoordinator", () => ({
 }));
 
 import { AccountSharingService } from "../src/sharing/accountSharingService";
-import { LocalUsageAnalyticsService } from "../src/services/localUsageAnalytics";
+import { LocalUsageAnalyticsService, scanLocalUsageAndAccountTokenUsage } from "../src/services/localUsageAnalytics";
 import { encryptSharingPayload, type SharingKeyMaterial } from "../src/sharing/crypto";
 import { ACCOUNT_USAGE_PACKAGE_SCHEMA } from "../src/sharing/types";
 import type { CodexAccountRecord, SharedCodexAccountJson } from "../src/core/types";
@@ -325,8 +325,9 @@ describe("AccountSharingService manual remote usage reads", () => {
       globalState: { get: vi.fn(), update: vi.fn(async () => undefined) },
       secrets: { delete: vi.fn(async () => undefined) }
     };
+    let now = 1_000;
     const service = new AccountSharingService(context as never, repo as never, vi.fn(), {
-      now: () => 1_000,
+      now: () => now,
       relayUrl: () => "https://relay.example.invalid",
       bootstrapToken: () => "bootstrap-token"
     });
@@ -349,6 +350,7 @@ describe("AccountSharingService manual remote usage reads", () => {
     const before = JSON.parse(await readFile(sharingStatePath, "utf8")) as { state: unknown };
     const poll = vi.spyOn(service, "poll").mockResolvedValue(undefined);
     const calls: Array<{ url: string; body?: string }> = [];
+    let rejectSubmission = true;
     fetchWithTimeoutMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, body: typeof init?.body === "string" ? init.body : undefined });
@@ -356,6 +358,10 @@ describe("AccountSharingService manual remote usage reads", () => {
         return new Response(JSON.stringify({ mailboxToken: "mailbox-token" }), { status: 200 });
       }
       if (url.endsWith("/v1/sharing/usage-requests")) {
+        if (rejectSubmission) {
+          rejectSubmission = false;
+          throw new Error("fixture connection refused");
+        }
         return new Response(
           JSON.stringify({
             requests: [
@@ -366,8 +372,8 @@ describe("AccountSharingService manual remote usage reads", () => {
                 toUserId: sync.peerUserId,
                 state: "pending",
                 refresh: true,
-                createdAt: 1_000,
-                expiresAt: 61_000
+                createdAt: now + 2_000,
+                expiresAt: now + 62_000
               }
             ]
           }),
@@ -377,15 +383,31 @@ describe("AccountSharingService manual remote usage reads", () => {
       throw new Error(`unexpected request: ${url}`);
     });
 
+    const failed = service.refreshRemoteAccountUsage("account-1");
+    const waiting = {
+      usageReadPending: true,
+      accountUsageSources: [{ syncId: sync.syncId, refreshStatus: "pending", refreshExpiresAt: 61_000 }]
+    };
+    expect(service.getDashboardView()).toMatchObject(waiting);
+    await expect(failed).rejects.toThrow("fixture connection refused");
+    expect(service.getDashboardView()).toMatchObject(waiting);
+    now = 61_000;
+    expect(service.getDashboardView()).toMatchObject({
+      usageReadPending: false,
+      accountUsageSources: [{ syncId: sync.syncId, refreshStatus: "timedOut" }]
+    });
+    expect(poll).not.toHaveBeenCalled();
+
     await service.refreshRemoteAccountUsage("account-1");
     await expect(service.refreshRemoteAccountUsage("another-account", sync.syncId)).rejects.toThrow("从设备用量");
 
     expect(poll).toHaveBeenCalledOnce();
     expect(calls.map((call) => call.url)).toEqual([
       "https://relay.example.invalid/v1/sharing/register",
+      "https://relay.example.invalid/v1/sharing/usage-requests",
       "https://relay.example.invalid/v1/sharing/usage-requests"
     ]);
-    expect(JSON.parse(calls[1]?.body ?? "{}")).toEqual({ syncIds: [sync.syncId], refresh: true });
+    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({ syncIds: [sync.syncId], refresh: true });
 
     const after = JSON.parse(await readFile(sharingStatePath, "utf8")) as { state: unknown };
     expect(after.state).toEqual(before.state);
@@ -395,14 +417,19 @@ describe("AccountSharingService manual remote usage reads", () => {
     expect(service.getDashboardView()).toMatchObject({
       usageReadAvailable: true,
       usageReadPending: true,
-      accountUsageSources: [{ syncId: sync.syncId, refreshStatus: "pending", refreshExpiresAt: 61_000 }]
+      accountUsageSources: [{ syncId: sync.syncId, refreshStatus: "pending", refreshExpiresAt: 121_000 }]
+    });
+    now = 121_000;
+    expect(service.getDashboardView()).toMatchObject({
+      usageReadPending: false,
+      accountUsageSources: [{ syncId: sync.syncId, refreshStatus: "timedOut" }]
     });
     service.dispose();
   });
 });
 
 describe("AccountSharingService follower usage refresh", () => {
-  it("scans an online follower and updates its row while another follower times out", async () => {
+  it.each(["runtime journal", "account-scoped session"])("publishes fresh follower usage using %s", async (attributionSource) => {
     const directory = await mkdtemp(path.join(tmpdir(), "codex-sharing-fresh-usage-"));
     directories.push(directory);
     const staticTime = Date.parse("2026-07-14T12:00:00.000Z");
@@ -411,14 +438,23 @@ describe("AccountSharingService follower usage refresh", () => {
     const accountId = "shared-account";
     const account = {
       id: accountId,
+      userId: "chatgpt-user",
+      accountId: "chatgpt-workspace",
       quotaSummary: { hourlyWindowPresent: true, hourlyResetTime: resetAt, hourlyWindowMinutes: 300 }
     } as CodexAccountRecord;
     const sessionsPath = path.join(directory, "sessions");
     const attributionDirectory = path.join(directory, "attribution");
+    const useSessionAttribution = attributionSource === "account-scoped session";
     const timestamp = new Date(now - 1_000).toISOString();
     await Promise.all([mkdir(sessionsPath), mkdir(attributionDirectory)]);
     await writeFile(path.join(sessionsPath, "rollout.jsonl"), [
-      { type: "session_meta", payload: { id: "example-thread" } },
+      { type: "session_meta", payload: {
+        id: "example-thread",
+        model_provider: "openai",
+        account_scoped: true,
+        creator_user_id: account.userId,
+        creator_account_id: account.accountId
+      } },
       { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
       {
         type: "event_msg",
@@ -430,9 +466,11 @@ describe("AccountSharingService follower usage refresh", () => {
         }
       }
     ].map((value) => JSON.stringify(value)).join("\n") + "\n");
-    await writeFile(path.join(attributionDirectory, "activity.jsonl"), JSON.stringify({
-      v: 1, t: now - 2_000, th: "example-thread", a: accountId
-    }) + "\n");
+    if (!useSessionAttribution) {
+      await writeFile(path.join(attributionDirectory, "activity.jsonl"), JSON.stringify({
+        v: 1, t: now - 2_000, th: "example-thread", a: accountId
+      }) + "\n");
+    }
 
     const relay = createSharingRelay({ stateDir: path.join(directory, "relay"), bootstrapToken: "test-enroll", now: () => now });
     const server = createGatewayServer({
@@ -452,7 +490,11 @@ describe("AccountSharingService follower usage refresh", () => {
           sessionsPath,
           usageAttributionDirectory: attributionDirectory,
           now: () => now,
-          timeZone: "UTC"
+          timeZone: "UTC",
+          combinedScanner: (input) => scanLocalUsageAndAccountTokenUsage({
+            ...input,
+            sessionAccounts: useSessionAttribution ? [account] : undefined
+          })
         });
         const scan = vi.spyOn(usageAnalytics, "refreshAccountTokenUsage");
         const service = new AccountSharingService({
