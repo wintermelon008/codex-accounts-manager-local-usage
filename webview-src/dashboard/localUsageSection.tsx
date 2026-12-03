@@ -4,7 +4,8 @@ import type {
   DashboardCopy,
   DashboardLocalUsageRange,
   DashboardLocalUsageViewModel,
-  DashboardSettings
+  DashboardSettings,
+  DashboardState
 } from "../../src/domain/dashboard/types";
 import {
   deriveLocalUsageRange,
@@ -18,6 +19,8 @@ export function LocalUsageSection(props: {
   usage?: DashboardLocalUsageViewModel;
   copy: DashboardCopy;
   settings: DashboardSettings;
+  daemon?: DashboardState["daemon"];
+  language?: DashboardState["lang"];
   refreshPending: boolean;
   onRefresh: () => void;
 }) {
@@ -46,6 +49,12 @@ export function LocalUsageSection(props: {
   const priceSub = price.unpricedTokens > 0 ? copy.localUsagePriceUnpriced : undefined;
   const showPrice = settings.localUsageShowEquivalentPrice;
   const visibleModels = range.byModel.filter((row) => row.model !== "unknown");
+  const zh = props.language === "zh" || props.language === "zh-hant";
+  const nextDaemonRefresh = props.daemon
+    ? new Intl.DateTimeFormat(zh ? "zh-CN" : "en-US", {
+        timeZone: "Asia/Shanghai", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+      }).format(props.daemon.dailyUsage.nextAt)
+    : undefined;
 
   return (
     <section class="section local-usage-section">
@@ -53,21 +62,27 @@ export function LocalUsageSection(props: {
         <div>
           <div class="local-usage-title-row">
             <div class="header-title">{copy.localUsageTitle}</div>
-            <ActionButton
-              class="toolbar-btn local-usage-refresh-btn"
-              pending={props.refreshPending}
-              disabled={usage.isRefreshing || props.refreshPending}
-              onClick={props.onRefresh}
-            >
-              {copy.localUsageRefreshBtn}
-            </ActionButton>
+            <div class="local-usage-refresh-controls">
+              <ActionButton
+                class="toolbar-btn local-usage-refresh-btn"
+                pending={props.refreshPending}
+                disabled={usage.isRefreshing || props.refreshPending}
+                onClick={props.onRefresh}
+              >
+                {copy.localUsageRefreshBtn}
+              </ActionButton>
+              {nextDaemonRefresh ? (
+                <span class="local-usage-next-refresh" title={props.daemon?.dailyUsage.error}>
+                  {zh ? "下次自动刷新" : "Next automatic refresh"} {nextDaemonRefresh} {zh ? "北京时间" : "CST (Beijing)"}
+                </span>
+              ) : null}
+            </div>
           </div>
         </div>
         {freshness ? (
           <div class={`local-usage-freshness ${usage.isRefreshing ? "is-refreshing" : ""}`}>{freshness}</div>
         ) : null}
       </div>
-
       {usage.status === "loading" ? <div class="local-usage-status">{copy.localUsageLoading}</div> : null}
       {usage.status === "unavailable" ? <div class="local-usage-status">{copy.localUsageUnavailable}</div> : null}
 

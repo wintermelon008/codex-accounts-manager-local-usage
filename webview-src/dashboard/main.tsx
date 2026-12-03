@@ -1435,6 +1435,8 @@ function App({ extensionVersion }: { extensionVersion?: string }) {
           usage={snapshot.localUsage}
           copy={snapshot.copy}
           settings={snapshot.settings}
+          daemon={snapshot.daemon}
+          language={snapshot.lang}
           refreshPending={localUsageRefreshPending}
           onRefresh={() => sendAction("refreshLocalUsage")}
         />

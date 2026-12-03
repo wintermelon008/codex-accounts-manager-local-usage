@@ -10,7 +10,7 @@ import {
   RuntimeAccountSwitchOutcome
 } from "../codex";
 import type { RuntimeSwitchSource } from "../application/accounts/runtimeSwitchCoordinator";
-import type { DeviceSharingService } from "../sharing";
+import type { ManagerSharingController } from "../sharing";
 
 /**
  * 注册所有命令
@@ -31,7 +31,7 @@ export function registerCommands(
   options: {
     resetSeamlessSwitchRuntime?: () => void | Promise<void>;
     repairSeamlessSwitchRuntime?: () => Promise<HotSwitchRuntimeRepairResult>;
-    accountSharing?: DeviceSharingService;
+    accountSharing?: ManagerSharingController;
     requestQuotaCountdownAfterManualReset?: (accountId: string) => void;
   } = {}
 ): void {

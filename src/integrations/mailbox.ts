@@ -12,7 +12,10 @@ type MailboxIntegrationConstructor = new (
   vscodeApi: typeof vscode,
   context: vscode.ExtensionContext,
   api: CodexAccountsIntegrationApi,
-  options?: { onEnabledChanged?: (enabled: boolean) => void | Promise<void> }
+  options?: {
+    onEnabledChanged?: (enabled: boolean) => void | Promise<void>;
+    backgroundManaged?: () => boolean;
+  }
 ) => MailboxIntegrationHandle;
 
 const requireModule = createRequire(__filename);
@@ -21,14 +24,15 @@ const requireModule = createRequire(__filename);
 export function createMailboxIntegration(
   context: vscode.ExtensionContext,
   api: CodexAccountsIntegrationApi,
-  onEnabledChanged?: (enabled: boolean) => void | Promise<void>
+  onEnabledChanged?: (enabled: boolean) => void | Promise<void>,
+  backgroundManaged?: () => boolean
 ): MailboxIntegrationHandle {
   const modulePath = resolveMailboxIntegrationPath();
   const loaded = requireModule(modulePath) as { MailboxIntegration?: MailboxIntegrationConstructor };
   if (typeof loaded.MailboxIntegration !== "function") {
     throw new Error(`Mailbox integration module is incomplete: ${modulePath}`);
   }
-  return new loaded.MailboxIntegration(vscode, context, api, { onEnabledChanged });
+  return new loaded.MailboxIntegration(vscode, context, api, { onEnabledChanged, backgroundManaged });
 }
 
 function resolveMailboxIntegrationPath(): string {

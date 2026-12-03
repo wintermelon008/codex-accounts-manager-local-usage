@@ -778,6 +778,7 @@ export interface DashboardState {
   accounts: DashboardAccountViewModel[];
   accountPriorityIds?: string[];
   localUsage?: DashboardLocalUsageViewModel;
+  daemon?: import("../../integrations/managerControlServer").ManagerDaemonStatus;
   integrations?: DashboardIntegrationViewModel[];
   integrationSettings?: DashboardIntegrationSettingViewModel[];
   seamlessRuntime?: DashboardSeamlessRuntimeViewModel;

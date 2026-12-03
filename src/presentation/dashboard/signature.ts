@@ -174,6 +174,7 @@ export function buildDashboardStateSignature(state: DashboardState): string {
     (state.accountPriorityIds ?? []).join(","),
     accountSignature,
     localUsageSignature,
+    JSON.stringify(state.daemon ?? null),
     integrationsSignature,
     JSON.stringify(state.integrationSettings ?? []),
     seamlessRuntimeSignature,

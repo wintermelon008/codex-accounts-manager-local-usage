@@ -1,4 +1,4 @@
-import type { ManagerControlJob } from "./managerControlServer";
+import type { ManagerControlJob, ManagerDaemonStatus } from "./managerControlServer";
 import { fetchWithTimeout } from "../utils/network";
 
 const CONTROL_HOST = "127.0.0.1";
@@ -26,6 +26,39 @@ export type ManagerControlRefreshDispatch = {
  */
 export class ManagerControlClient {
   constructor(private readonly options: ManagerControlClientOptions) {}
+
+  async readDaemonStatus(): Promise<ManagerDaemonStatus | undefined> {
+    return this.daemonRequest<ManagerDaemonStatus>("daemon", undefined, 1_000).catch(() => undefined);
+  }
+
+  async daemonRequest<T>(
+    route: "daemon" | "sharing" | "sharing/actions" | "sharing/preferences" | "usage/refresh-local",
+    data?: unknown,
+    timeout = this.requestTimeoutMs()
+  ): Promise<T> {
+    const baseUrl = this.getBaseUrl();
+    const token = this.options.getToken()?.trim();
+    if (!baseUrl || !token) {
+      throw new Error("Manager daemon control is not configured");
+    }
+    const response = await fetchWithTimeout(
+      baseUrl + "/api/manager/" + route,
+      {
+        method: data === undefined ? "GET" : "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: data === undefined ? undefined : JSON.stringify(data)
+      },
+      timeout,
+      "Manager daemon control request",
+      { bypassProxy: true }
+    );
+    const value: unknown = await response.json().catch(() => undefined);
+    if (!response.ok) {
+      const detail = isRecord(value) ? value["error"] : undefined;
+      throw new Error(typeof detail === "string" ? detail : `Manager daemon returned HTTP ${response.status}`);
+    }
+    return value as T;
+  }
 
   async refreshQuotas(accountIds?: readonly string[]): Promise<ManagerControlRefreshDispatch | undefined> {
     const baseUrl = this.getBaseUrl();

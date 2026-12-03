@@ -25,11 +25,11 @@ export const LOCAL_USAGE_SCAN_LEASE_MS = 60 * 1000;
 export const ACCOUNT_TOKEN_USAGE_RETENTION_DAYS = 31;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const CACHE_FILE_NAME = "local-usage-analytics-v9.json";
+export const LOCAL_USAGE_CACHE_FILE_NAME = "local-usage-analytics-v9.json";
 const ARCHIVED_SESSIONS_DIRECTORY_NAME = "archived_sessions";
 export const ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME = "account-token-usage-v4.json";
 export const ACCOUNT_USAGE_ATTRIBUTION_DIRECTORY_NAME = "account-usage-attribution";
-export const LOCAL_USAGE_SCAN_LEASE_FILE_NAME = `${CACHE_FILE_NAME}.scan-lease`;
+export const LOCAL_USAGE_SCAN_LEASE_FILE_NAME = `${LOCAL_USAGE_CACHE_FILE_NAME}.scan-lease`;
 const CACHE_SCHEMA_VERSION = 9;
 const ACCOUNT_TOKEN_USAGE_CACHE_SCHEMA_VERSION = 5;
 const LEGACY_ACCOUNT_TOKEN_USAGE_CACHE_SCHEMA_VERSION = 4;
@@ -195,7 +195,7 @@ type ScannedTokenUsage = {
  * deliberately excluded from the returned view model and persisted cache.
  */
 export class LocalUsageAnalyticsService {
-  private refreshPromise: Promise<void> | undefined;
+  private refreshPromise: Promise<boolean> | undefined;
   private readonly refreshCallbacks = new Set<() => void>();
   private snapshot: DashboardLocalUsageViewModel | undefined;
   private accountTokenUsage: AccountTokenUsageSnapshot | undefined;
@@ -242,8 +242,12 @@ export class LocalUsageAnalyticsService {
    * window while preserving the shared cross-host scan lease.
    */
   async refresh(onRefreshed?: () => void): Promise<void> {
+    await this.refreshNow(onRefreshed);
+  }
+
+  async refreshNow(onRefreshed?: () => void): Promise<boolean> {
     await this.syncSnapshotsFromCache();
-    await this.startRefresh(onRefreshed, true);
+    return this.startRefresh(onRefreshed, true);
   }
 
   async refreshAccountTokenUsage(waitForLeaseMs: number): Promise<AccountTokenUsageSnapshot> {
@@ -372,7 +376,7 @@ export class LocalUsageAnalyticsService {
     }
   }
 
-  private startRefresh(onRefreshed?: () => void, force = false): Promise<void> {
+  private startRefresh(onRefreshed?: () => void, force = false): Promise<boolean> {
     if (onRefreshed) {
       this.refreshCallbacks.add(onRefreshed);
     }
@@ -381,8 +385,9 @@ export class LocalUsageAnalyticsService {
     }
 
     this.refreshPromise = this.refreshWithLease(force)
-      .catch((error: unknown) => {
+      .then(() => true, (error: unknown) => {
         console.warn("[codexAccounts] local usage scan failed", error);
+        return false;
       })
       .finally(() => {
         this.refreshPromise = undefined;
@@ -534,7 +539,7 @@ export class LocalUsageAnalyticsService {
   }
 
   private cachePath(): string {
-    return path.join(this.options.globalStoragePath, CACHE_FILE_NAME);
+    return path.join(this.options.globalStoragePath, LOCAL_USAGE_CACHE_FILE_NAME);
   }
 
   private accountTokenUsageCachePath(): string {

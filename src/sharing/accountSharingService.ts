@@ -1,4 +1,4 @@
-import * as vscode from "vscode";
+import type * as vscode from "vscode";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import * as path from "node:path";
@@ -10,11 +10,11 @@ import type {
   DashboardSharingViewModel
 } from "../domain/dashboard/types";
 import { fetchWithTimeout, isRetriableHttpStatus, isRetriableNetworkError, retryWithBackoff } from "../utils/network";
-import { importSharedAccountsIntoBalancePool } from "../application/accounts/importIntoBalancePool";
+import { importSharedAccountsIntoBalancePool, type BalancePoolQuotaRefresher } from "../application/accounts/importIntoBalancePool";
 import {
   resolveAccountLifetimeTokenUsage,
   resolveAccountTokenUsage
-} from "../application/dashboard/buildDashboardState";
+} from "../application/dashboard/accountTokenUsage";
 import type { AccountsRepository } from "../storage";
 import { getPrivateStatePaths } from "../storage";
 import {
@@ -67,11 +67,11 @@ import {
   writeAccountUsageState
 } from "./accountUsage";
 import { RelaySshFallbackTunnel, type RelaySshFallbackTransport } from "./relaySshFallback";
+import { SHARING_ENABLED_KEY, type SharingContext, type SharingEditor } from "./sharingHost";
 
 const SHARING_STATE_KEY = "codexAccounts.accountSharing.v1";
 const SHARING_KEYS_SECRET = "codexAccounts.accountSharing.keys.v1";
 const SHARING_RELAY_TOKEN_SECRET = "codexAccounts.accountSharing.relayToken.v1";
-const SHARING_ENABLED_KEY = "codexAccounts.accountSharing.enabled.v1";
 const SHARING_LOCAL_STATE_VERSION = 1;
 export const SHARING_POLL_INTERVAL_MS = 10_000;
 const SHARING_HANDSHAKE_TIMEOUT_MS = 60_000;
@@ -95,6 +95,10 @@ const CREDENTIAL_SYNC_RETRY_MAX_MS = 5 * 60 * 1_000;
 type SwitchAway = (accountId: string) => Promise<boolean>;
 
 export type SharingServiceOptions = {
+  editor?: SharingEditor;
+  ownsSharingLease?: () => boolean;
+  retainUsageRequests?: boolean;
+  refreshImportedAccountQuota?: BalancePoolQuotaRefresher;
   now?: () => number;
   relayUrl?: () => string;
   bootstrapToken?: () => string | undefined;
@@ -130,6 +134,7 @@ type SharingLocalStateFile = {
 };
 
 export class AccountSharingService implements vscode.Disposable {
+  private editor!: SharingEditor;
   private keys: SharingKeyMaterial | undefined;
   private state: SharingState | undefined;
   private relayToken: string | undefined;
@@ -162,7 +167,7 @@ export class AccountSharingService implements vscode.Disposable {
   private stateWrite: Promise<void> = Promise.resolve();
 
   constructor(
-    private readonly context: vscode.ExtensionContext,
+    private readonly context: SharingContext,
     private readonly repo: AccountsRepository,
     private readonly onChanged: () => void,
     private readonly options: SharingServiceOptions = {}
@@ -181,6 +186,7 @@ export class AccountSharingService implements vscode.Disposable {
     if (this.initialized) {
       return;
     }
+    this.editor = this.options.editor ?? await import("vscode");
     const direct = this.options.direct;
     const legacyState = direct ? undefined : this.context.globalState.get<Partial<SharingState>>(SHARING_STATE_KEY);
     this.enabled = this.context.globalState.get<boolean>(SHARING_ENABLED_KEY, true) !== false;
@@ -443,10 +449,25 @@ export class AccountSharingService implements vscode.Disposable {
     if (syncs.length === 0) {
       throw new Error("当前没有可读取的从设备用量");
     }
+    const syncIds = syncs.map((sync) => sync.syncId);
+    if (this.options.retainUsageRequests) {
+      this.accountUsageState.queuedRefreshSyncIds = Array.from(new Set([
+        ...(this.accountUsageState.queuedRefreshSyncIds ?? []),
+        ...syncIds
+      ]));
+      await this.persistAccountUsageState();
+      this.onChanged();
+    } else {
+      await this.sendUsageRefreshRequests(syncIds);
+    }
+    void this.poll();
+  }
+
+  private async sendUsageRefreshRequests(syncIds: readonly string[]): Promise<void> {
     await this.ensureRelayRegistration();
     const response = await this.request<{ requests: AccountUsageReadRequest[] }>("/v1/sharing/usage-requests", {
       method: "POST",
-      body: JSON.stringify({ syncIds: syncs.map((sync) => sync.syncId), refresh: true })
+      body: JSON.stringify({ syncIds, refresh: true })
     });
     const requests = response.requests ?? [];
     if (requests.length === 0 || requests.some((request) => request.refresh !== true)) {
@@ -481,7 +502,6 @@ export class AccountSharingService implements vscode.Disposable {
     this.accountUsageLastError = undefined;
     await this.persistAccountUsageState();
     this.onChanged();
-    void this.poll();
   }
 
   getDashboardView(): DashboardSharingViewModel {
@@ -515,7 +535,8 @@ export class AccountSharingService implements vscode.Disposable {
       usageReadAvailable:
         Boolean(this.options.direct || this.getRelayUrl()) &&
         this.activeCredentialSyncs().some((sync) => sync.role === "primary" && sync.state === "active"),
-      usageReadPending: this.accountUsageState.pendingRequests.length > 0,
+      usageReadPending: this.accountUsageState.pendingRequests.length > 0 ||
+        Boolean(this.accountUsageState.queuedRefreshSyncIds?.length),
       usageReadLastAt:
         this.accountUsageState.sources.reduce((latest, source) => Math.max(latest, source.receivedAt), 0) || undefined,
       usageReadError: this.accountUsageLastError,
@@ -527,7 +548,8 @@ export class AccountSharingService implements vscode.Disposable {
     if (this.pollInFlight) {
       return this.pollInFlight;
     }
-    if (this.disposed || !this.initialized || !this.enabled || (!this.options.direct && !this.getRelayUrl())) {
+    if (this.disposed || !this.initialized || !this.enabled || this.options.ownsSharingLease?.() === false ||
+        (!this.options.direct && !this.getRelayUrl())) {
       return;
     }
     this.relayPollActive = true;
@@ -535,7 +557,11 @@ export class AccountSharingService implements vscode.Disposable {
       .then(() => {
         this.relaySshFallback?.recordDirectSuccess();
         this.lastSyncAt = this.options.direct ? this.options.direct.lastExchangeAt() : this.now();
+        const recovered = this.lastSyncError !== undefined;
         this.lastSyncError = undefined;
+        if (recovered && this.options.ownsSharingLease) {
+          this.onChanged();
+        }
         return this.persistSyncHealth();
       })
       .catch(async (error: unknown) => {
@@ -546,6 +572,7 @@ export class AccountSharingService implements vscode.Disposable {
           this.relaySshFallback?.recordDirectSuccess();
         }
         const message = describeError(error);
+        const statusChanged = this.lastSyncError !== message;
         this.lastSyncError = message;
         await this.persistSyncHealth();
         if (!this.disposed) {
@@ -553,6 +580,9 @@ export class AccountSharingService implements vscode.Disposable {
           // Sync health is diagnostic state only. Do not rebuild the Dashboard
           // on every transient DERP/Relay error; the next explicit sharing
           // action or a real lease/request change will publish the view.
+          if (statusChanged && this.options.ownsSharingLease) {
+            this.onChanged();
+          }
         }
       })
       .finally(() => {
@@ -565,7 +595,7 @@ export class AccountSharingService implements vscode.Disposable {
   async configureRelay(): Promise<void> {
     const current = this.getRelayUrl();
     this.assertEnabled();
-    const entered = await vscode.window.showInputBox({
+    const entered = await this.editor.window.showInputBox({
       prompt: "输入共享 Relay URL；两台 Manager 必须使用同一个 Relay",
       value: current,
       placeHolder: "https://manager-sharing.example.com"
@@ -582,13 +612,17 @@ export class AccountSharingService implements vscode.Disposable {
     if (!normalized) {
       throw new Error("共享 Relay URL 无效");
     }
-    await vscode.workspace
+    await this.editor.workspace
       .getConfiguration("codexAccounts")
-      .update("sharingRelayUrl", normalized, vscode.ConfigurationTarget.Global);
+      .update("sharingRelayUrl", normalized, this.editor.ConfigurationTarget.Global);
     this.relayToken = undefined;
     this.relayRegistrationValidatedAt = undefined;
     await this.persistLocalState();
-    await this.poll();
+    if (this.options.ownsSharingLease) {
+      void this.poll();
+    } else {
+      await this.poll();
+    }
     this.onChanged();
   }
 
@@ -605,7 +639,7 @@ export class AccountSharingService implements vscode.Disposable {
     this.onChanged();
   }
 
-  async removePeer(userId: string): Promise<boolean> {
+  async removePeer(userId: string, confirmed = false): Promise<boolean> {
     this.assertInitialized();
     this.assertEnabled();
     const peer = this.state!.peers.find((candidate) => candidate.userId === userId);
@@ -625,13 +659,15 @@ export class AccountSharingService implements vscode.Disposable {
     if (this.activeCredentialSyncs().some((sync) => sync.peerUserId === userId)) {
       throw new Error("该好友仍有续期同步，请先停止同步后再删除好友");
     }
-    const choice = await vscode.window.showWarningMessage(
-      `删除好友 ${peer.note?.trim() || peer.displayName}？删除后双方需要重新发送并接受好友请求才能共享账号。`,
-      { modal: true },
-      "删除好友"
-    );
-    if (choice !== "删除好友") {
-      return false;
+    if (!confirmed) {
+      const choice = await this.editor.window.showWarningMessage(
+        `删除好友 ${peer.note?.trim() || peer.displayName}？删除后双方需要重新发送并接受好友请求才能共享账号。`,
+        { modal: true },
+        "删除好友"
+      );
+      if (choice !== "删除好友") {
+        return false;
+      }
     }
     await this.request(`/v1/sharing/peers/${encodeURIComponent(userId)}/remove`, { method: "POST" });
     this.state!.peers = this.state!.peers.filter((candidate) => candidate.userId !== userId);
@@ -696,23 +732,28 @@ export class AccountSharingService implements vscode.Disposable {
     this.onChanged();
   }
 
-  async resetIdentity(): Promise<void> {
+  async resetIdentity(confirmed = false): Promise<void> {
     this.assertInitialized();
     this.assertEnabled();
     const activeLeases = this.state!.leases.filter(
       (lease) => lease.state !== "returned" && lease.state !== "failed" && lease.state !== "expired"
     );
     if (activeLeases.length > 0 || this.activeCredentialSyncs().length > 0) {
-      void vscode.window.showWarningMessage("当前存在活动共享或续期同步，请先停止后再重新生成共享 ID。 ");
+      if (confirmed) {
+        throw new Error("当前存在活动共享或续期同步，请先停止后再重新生成共享 ID");
+      }
+      void this.editor.window.showWarningMessage("当前存在活动共享或续期同步，请先停止后再重新生成共享 ID。 ");
       return;
     }
-    const choice = await vscode.window.showWarningMessage(
-      "重新生成后，本机共享 ID、好友关系和共享请求记录都会变化；账号池和账号凭据不会被删除。继续？",
-      { modal: true },
-      "重新生成共享 ID"
-    );
-    if (choice !== "重新生成共享 ID") {
-      return;
+    if (!confirmed) {
+      const choice = await this.editor.window.showWarningMessage(
+        "重新生成后，本机共享 ID、好友关系和共享请求记录都会变化；账号池和账号凭据不会被删除。继续？",
+        { modal: true },
+        "重新生成共享 ID"
+      );
+      if (choice !== "重新生成共享 ID") {
+        return;
+      }
     }
 
     const displayName = this.state!.profile.displayName;
@@ -734,7 +775,7 @@ export class AccountSharingService implements vscode.Disposable {
     await this.persistState();
     await this.persistAccountUsageState();
     this.onChanged();
-    void vscode.window.showInformationMessage(`已生成新的共享 ID：${profile.userId}`);
+    void this.editor.window.showInformationMessage(`已生成新的共享 ID：${profile.userId}`);
   }
 
   async shareAccountsWithPrompt(accountIds: readonly string[], language: DashboardLanguage): Promise<void> {
@@ -742,14 +783,14 @@ export class AccountSharingService implements vscode.Disposable {
     this.assertEnabled();
     const peers = this.getTrustedPeers();
     if (peers.length === 0) {
-      void vscode.window.showWarningMessage(
+      void this.editor.window.showWarningMessage(
         language === "zh" || language === "zh-hant"
           ? "还没有已接受的共享对象。请先打开账号共享，使用对方用户 ID 添加并等待对方接受。"
           : "No accepted sharing peers are available. Add a user ID and wait for the peer to accept first."
       );
       return;
     }
-    const selectedPeer = await vscode.window.showQuickPick(
+    const selectedPeer = await this.editor.window.showQuickPick(
       peers.map((peer) => ({
         label: peer.note?.trim() || peer.displayName,
         description: peer.note?.trim() ? `${peer.displayName} · ${peer.userId}` : peer.userId,
@@ -985,7 +1026,7 @@ export class AccountSharingService implements vscode.Disposable {
     }
     await this.persistState();
     this.onChanged();
-    void vscode.window.showInformationMessage(
+    void this.editor.window.showInformationMessage(
       `已将 ${uniqueIds.length} 个账号共享给 ${peer.displayName}，归还期限为 ${formatDate(expiresAt)}。`
     );
   }
@@ -1133,7 +1174,7 @@ export class AccountSharingService implements vscode.Disposable {
     let close = false;
     while (!close) {
       const profile = this.getProfile();
-      const choice = await vscode.window.showQuickPick(
+      const choice = await this.editor.window.showQuickPick(
         [
           { label: `复制我的共享 ID：${profile.userId}`, action: "copy" },
           { label: "搜索/添加用户", action: "add" },
@@ -1155,8 +1196,8 @@ export class AccountSharingService implements vscode.Disposable {
         continue;
       }
       if (choice.action === "copy") {
-        await vscode.env.clipboard.writeText(profile.userId);
-        void vscode.window.showInformationMessage(`已复制共享 ID：${profile.userId}`);
+        await this.editor.env.clipboard.writeText(profile.userId);
+        void this.editor.window.showInformationMessage(`已复制共享 ID：${profile.userId}`);
       } else if (choice.action === "add") {
         await this.addPeerFromPrompt();
       } else if (choice.action === "remove") {
@@ -1315,6 +1356,19 @@ export class AccountSharingService implements vscode.Disposable {
     }>("/v1/sharing/credential-syncs/sent");
     if (await this.processSentAccountUsageRequests(sent.usageRequests ?? [])) {
       this.onChanged();
+    }
+    const queued = this.accountUsageState.queuedRefreshSyncIds;
+    if (queued?.length) {
+      const pending = new Set(this.accountUsageState.pendingRequests.map((request) => request.syncId));
+      const ready = this.activeCredentialSyncs()
+        .filter((sync) => sync.role === "primary" && sync.state === "active" &&
+          queued.includes(sync.syncId) && !pending.has(sync.syncId))
+        .map((sync) => sync.syncId);
+      if (ready.length) {
+        await this.sendUsageRefreshRequests(ready).catch((error: unknown) => {
+          console.warn("[codexAccounts] follower usage refresh remains queued:", describeError(error));
+        });
+      }
     }
     for (const remote of sent.credentialSyncs ?? []) {
       const local = this.activeCredentialSyncs().find(
@@ -1519,6 +1573,10 @@ export class AccountSharingService implements vscode.Disposable {
       if (request.refresh) {
         const status = packageValue.refreshResult ?? "cached";
         changed = this.recordAccountUsageRefreshResult(request.syncId, request.id, request.createdAt, status) || changed;
+        if (this.accountUsageState.pendingRequests.some((pending) => pending.requestId === request.id)) {
+          this.accountUsageState.queuedRefreshSyncIds =
+            this.accountUsageState.queuedRefreshSyncIds?.filter((syncId) => syncId !== request.syncId);
+        }
       }
       const pendingCount = this.accountUsageState.pendingRequests.length;
       this.accountUsageState.pendingRequests = this.accountUsageState.pendingRequests.filter(
@@ -1685,7 +1743,7 @@ export class AccountSharingService implements vscode.Disposable {
 
   private async publishFollowerAccountUsageUpdate(sync: CredentialSyncRecord): Promise<void> {
     const snapshot = await readCachedAccountTokenUsage(getPrivateStatePaths(this.context).root);
-    if (!Number.isFinite(snapshot?.calculatedAt)) {
+    if (snapshot?.status !== "ready" || !Number.isFinite(snapshot.calculatedAt)) {
       return;
     }
     const current = this.state!.credentialSyncs.find(
@@ -1694,7 +1752,7 @@ export class AccountSharingService implements vscode.Disposable {
     if (!current) {
       return;
     }
-    const revision = Math.max(0, Math.floor(snapshot!.calculatedAt!));
+    const revision = Math.max(0, Math.floor(snapshot.calculatedAt!));
     const now = this.now();
     const previous = this.accountUsagePublishedRevisions.get(sync.syncId);
     if (
@@ -1833,7 +1891,7 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private getAccountUsageSyncIntervalMs(): number {
-    const configured = vscode.workspace
+    const configured = this.editor.workspace
       .getConfiguration("codexAccounts")
       .get<number>("sharedUsageSyncIntervalMinutes", 10);
     const minutes = Number.isFinite(configured) ? Math.floor(configured) : 10;
@@ -1865,6 +1923,7 @@ export class AccountSharingService implements vscode.Disposable {
       const pending = pendingBySyncId.get(sync.syncId);
       const result = this.accountUsageRefreshResults.get(sync.syncId);
       const refreshPending = pending && (!result || pending.createdAt >= result.createdAt);
+      const queuedRefresh = this.accountUsageState.queuedRefreshSyncIds?.includes(sync.syncId);
       return sync.accountIds.map((accountId): DashboardAccountUsageSourceViewModel => {
         const account = source?.accounts.find((entry) => entry.accountId === accountId);
         return {
@@ -1875,8 +1934,8 @@ export class AccountSharingService implements vscode.Disposable {
           sourceRole: "follower",
           calculatedAt: source?.calculatedAt,
           receivedAt: source?.receivedAt,
-          refreshStatus: refreshPending ? "pending" : result?.status,
-          refreshExpiresAt: refreshPending ? pending.expiresAt : undefined,
+          refreshStatus: refreshPending || queuedRefresh ? "pending" : result?.status,
+          refreshExpiresAt: refreshPending && !queuedRefresh ? pending.expiresAt : undefined,
           stale: source?.calculatedAt === undefined || now - source.calculatedAt > 30 * 60 * 1_000,
           tokenUsage: account?.tokenUsage,
           lifetimeTokenUsage: account?.lifetimeTokenUsage
@@ -2119,7 +2178,9 @@ export class AccountSharingService implements vscode.Disposable {
     }
 
     if (newEntries.length > 0) {
-      const summary = await importSharedAccountsIntoBalancePool(this.repo, newEntries, undefined, syncInfo);
+      const summary = await importSharedAccountsIntoBalancePool(
+        this.repo, newEntries, this.options.refreshImportedAccountQuota, syncInfo
+      );
       if (summary.imported !== newEntries.length) {
         throw new Error("some credential sync accounts could not be imported");
       }
@@ -2203,6 +2264,8 @@ export class AccountSharingService implements vscode.Disposable {
     this.accountUsageState.pendingRequests = this.accountUsageState.pendingRequests.filter(
       (request) => request.syncId !== sync.syncId
     );
+    this.accountUsageState.queuedRefreshSyncIds =
+      this.accountUsageState.queuedRefreshSyncIds?.filter((syncId) => syncId !== sync.syncId);
     await this.persistAccountUsageState();
   }
 
@@ -2395,7 +2458,9 @@ export class AccountSharingService implements vscode.Disposable {
         validateSharingPackage(packageValue, transfer);
         const { summary, lease, localAccountIds } = await this.serializeImports(async () => {
           await this.assertNoAccountConflict(packageValue.accounts);
-          const summary = await importSharedAccountsIntoBalancePool(this.repo, packageValue.accounts);
+          const summary = await importSharedAccountsIntoBalancePool(
+            this.repo, packageValue.accounts, this.options.refreshImportedAccountQuota
+          );
           const localAccountIds = summary.accounts
             .map((account) => account.accountId)
             .filter((accountId): accountId is string => Boolean(accountId));
@@ -2439,7 +2504,7 @@ export class AccountSharingService implements vscode.Disposable {
           await this.persistState();
           continue;
         }
-        void vscode.window.showInformationMessage(
+        void this.editor.window.showInformationMessage(
           `已自动导入 ${summary.imported} 个共享账号，并加入无感池。归还期限为 ${formatDate(transfer.expiresAt)}。`
         );
       } catch (error) {
@@ -2770,7 +2835,7 @@ export class AccountSharingService implements vscode.Disposable {
     lease.pendingEnvelope = undefined;
     await this.persistState();
     this.onChanged();
-    void vscode.window.showWarningMessage("共享接收端在 1 分钟内未确认，已自动取消，共享前账号状态已恢复。 ");
+    void this.editor.window.showWarningMessage("共享接收端在 1 分钟内未确认，已自动取消，共享前账号状态已恢复。 ");
   }
 
   private async finalizeOutgoingAccounts(
@@ -3054,7 +3119,7 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async createRelaySshFallback(): Promise<RelaySshFallbackTransport | undefined> {
-    const configured = vscode.workspace
+    const configured = this.editor.workspace
       .getConfiguration("codexAccounts")
       .get<{ enabled?: boolean; sshAlias?: string }>("sharingRelaySshFallback", {});
     let enabled = configured.enabled === true;
@@ -3164,6 +3229,9 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async persistSyncHealth(): Promise<void> {
+    if (this.options.ownsSharingLease) {
+      return;
+    }
     await writeFile(
       this.sharingStatePaths().sharingHealth,
       JSON.stringify(
@@ -3232,19 +3300,19 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async addPeerFromPrompt(): Promise<void> {
-    const userId = await vscode.window.showInputBox({ prompt: "输入对方的共享用户 ID" });
+    const userId = await this.editor.window.showInputBox({ prompt: "输入对方的共享用户 ID" });
     if (!userId?.trim()) {
       return;
     }
     const profile = await this.lookupUser(userId.trim());
-    const choice = await vscode.window.showInformationMessage(
+    const choice = await this.editor.window.showInformationMessage(
       `找到 ${profile.displayName}（${profile.userId}）。发送好友请求？`,
       { modal: true },
       "发送请求"
     );
     if (choice === "发送请求") {
       await this.addPeerById(profile.userId);
-      void vscode.window.showInformationMessage("好友请求已发送；对方接受后才能共享账号。 ");
+      void this.editor.window.showInformationMessage("好友请求已发送；对方接受后才能共享账号。 ");
     }
   }
 
@@ -3252,7 +3320,7 @@ export class AccountSharingService implements vscode.Disposable {
     const peers = this.getTrustedPeers().concat(
       this.state!.peers.filter((peer) => peer.relationship === "pending_outgoing")
     );
-    const selected = await vscode.window.showQuickPick(
+    const selected = await this.editor.window.showQuickPick(
       peers.map((peer) => ({
         label: peer.note?.trim() || peer.displayName,
         description: peer.note?.trim() ? `${peer.displayName} · ${peer.userId}` : peer.userId,
@@ -3266,7 +3334,7 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async handleRequestPrompt(): Promise<void> {
-    const request = await vscode.window.showQuickPick(
+    const request = await this.editor.window.showQuickPick(
       this.state!.pendingRequests.map((candidate) => ({
         label: candidate.fromProfile?.displayName ?? candidate.fromUserId,
         description: candidate.fromUserId,
@@ -3277,7 +3345,7 @@ export class AccountSharingService implements vscode.Disposable {
     if (!request) {
       return;
     }
-    const choice = await vscode.window.showInformationMessage(
+    const choice = await this.editor.window.showInformationMessage(
       `接受 ${request.label} 的共享请求？接受后对方仍需主动选择账号共享；接受本身不会授予账号权限。`,
       { modal: true },
       "接受",
@@ -3292,7 +3360,7 @@ export class AccountSharingService implements vscode.Disposable {
     const leases = this.state!.leases.filter(
       (lease) => lease.direction === "incoming" && lease.state !== "returned" && lease.state !== "failed"
     );
-    const selected = await vscode.window.showQuickPick(
+    const selected = await this.editor.window.showQuickPick(
       leases.map((lease) => ({
         label: `${lease.peerDisplayName ?? lease.peerUserId} · ${lease.accountIds.length} 个账号`,
         description: `截止 ${formatDate(lease.expiresAt)}`,
@@ -3303,7 +3371,7 @@ export class AccountSharingService implements vscode.Disposable {
     if (!selected) {
       return;
     }
-    const choice = await vscode.window.showWarningMessage(
+    const choice = await this.editor.window.showWarningMessage(
       "归还后会从本机 Manager 删除这些共享账号，并通知 owner。",
       { modal: true },
       "确认归还"
@@ -3317,14 +3385,14 @@ export class AccountSharingService implements vscode.Disposable {
     const profile = this.getProfile();
     const peers = this.getTrustedPeers();
     const leases = this.getLeases().filter((lease) => lease.state !== "returned");
-    void vscode.window.showInformationMessage(
+    void this.editor.window.showInformationMessage(
       `共享 ID：${profile.userId}\n已接受对象：${peers.length}\n活动租约：${leases.length}${this.getRelayUrl() ? "" : "\n尚未配置 Relay"}`
     );
   }
 
   private getRelayUrl(): string {
     return normalizeRelayUrl(
-      this.options.relayUrl?.() ?? vscode.workspace.getConfiguration("codexAccounts").get<string>("sharingRelayUrl", "")
+      this.options.relayUrl?.() ?? this.editor.workspace.getConfiguration("codexAccounts").get<string>("sharingRelayUrl", "")
     );
   }
 

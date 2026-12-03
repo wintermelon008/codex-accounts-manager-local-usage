@@ -1,4 +1,4 @@
-import * as vscode from "vscode";
+import type * as vscode from "vscode";
 import path from "node:path";
 import type { DashboardLanguage } from "../localization/languages";
 import type { DashboardAccountUsageSourceViewModel, DashboardSharingViewModel } from "../domain/dashboard/types";
@@ -8,6 +8,7 @@ import { createKeyedMutex } from "../utils/concurrency";
 import { isRetriableNetworkError } from "../utils/network";
 import { AccountSharingService, SHARING_POLL_INTERVAL_MS, type SharingServiceOptions } from "./accountSharingService";
 import { PeerSharing, defaultPeerListenUrl, type PeerContact } from "./peerSharing";
+import type { SharingContext, SharingEditor } from "./sharingHost";
 import { DIRECT_MIGRATION_SCHEMA, type CredentialSyncRecord, type DirectMigrationMessage, type SharingPublicProfile } from "./types";
 
 const DIRECT_LEASE_MS = 30_000;
@@ -15,6 +16,7 @@ const DIRECT_REQUEST_PREFIX = "direct:";
 
 /** Joins the legacy sharing view and independent device-to-device relationships. */
 export class DeviceSharingService implements vscode.Disposable {
+  private editor!: SharingEditor;
   private readonly legacy: AccountSharingService;
   private readonly imports = createKeyedMutex();
   private readonly migrations = createKeyedMutex();
@@ -32,7 +34,7 @@ export class DeviceSharingService implements vscode.Disposable {
   private directError?: string;
 
   constructor(
-    private readonly context: vscode.ExtensionContext,
+    private readonly context: SharingContext,
     private readonly repo: AccountsRepository,
     private readonly onChanged: () => void,
     private readonly options: Omit<SharingServiceOptions, "direct" | "findOtherSync" | "serializeImports" | "receiveDirectMigration"> = {}
@@ -46,6 +48,7 @@ export class DeviceSharingService implements vscode.Disposable {
   }
 
   async initialize(): Promise<void> {
+    this.editor = this.options.editor ?? await import("vscode");
     await this.legacy.initialize();
     await this.loadDirect().catch((error: unknown) => this.setDirectError(error));
   }
@@ -148,6 +151,12 @@ export class DeviceSharingService implements vscode.Disposable {
     };
   }
 
+  hasPrimarySync(accountId: string): boolean {
+    return this.services().some((service) => service.getCredentialSyncs().some(
+      (sync) => sync.role === "primary" && sync.accountIds.includes(accountId)
+    ));
+  }
+
   async poll(): Promise<void> {
     await Promise.all([this.legacy.poll(), this.pollDirect()]);
   }
@@ -160,6 +169,12 @@ export class DeviceSharingService implements vscode.Disposable {
   }
 
   async copyDirectInvitation(address?: string): Promise<void> {
+    const invite = await this.createDirectInvitation(address);
+    await this.editor.env.clipboard.writeText(invite.text);
+    void this.editor.window.showInformationMessage(`直连邀请已复制，当前设备监听 ${invite.address}`);
+  }
+
+  async createDirectInvitation(address?: string): Promise<{ text: string; address: string }> {
     const direct = await this.requireDirect();
     const listenUrl = address?.trim() || direct.listenUrl || defaultPeerListenUrl();
     if (!listenUrl) {
@@ -170,21 +185,25 @@ export class DeviceSharingService implements vscode.Disposable {
     } else {
       await this.configureDirect(listenUrl);
     }
-    await vscode.env.clipboard.writeText(direct.createInvitation());
-    void vscode.window.showInformationMessage(`直连邀请已复制，当前设备监听 ${direct.listenUrl}`);
+    return { text: direct.createInvitation(), address: listenUrl };
   }
 
   async joinDirect(invitation?: string): Promise<void> {
-    const value = (invitation ?? await vscode.env.clipboard.readText()).trim();
+    const state = await this.acceptDirectInvitation(invitation ?? await this.editor.env.clipboard.readText());
+    void this.editor.window.showInformationMessage(state === "pending"
+      ? "直连请求已送达，请在生成邀请的设备上接受"
+      : "已与好友建立直连");
+  }
+
+  async acceptDirectInvitation(invitation: string): Promise<"pending" | "trusted"> {
+    const value = invitation.trim();
     if (!value) {
       throw new Error("请先在对方设备上复制直连邀请");
     }
     const direct = await this.requireDirect();
     const state = await direct.join(value, (id) => this.legacy.getTrustedPeers().find((peer) => peer.userId === id));
-    void vscode.window.showInformationMessage(state === "pending"
-      ? "直连请求已送达，请在生成邀请的设备上接受"
-      : "已与好友建立直连");
     void this.pollDirect();
+    return state;
   }
 
   async acceptRequest(requestId: string, accepted: boolean): Promise<void> {
@@ -215,7 +234,7 @@ export class DeviceSharingService implements vscode.Disposable {
       await this.legacy.shareAccountsWithPrompt(accountIds, language);
       return;
     }
-    const selected = await vscode.window.showQuickPick(
+    const selected = await this.editor.window.showQuickPick(
       peers.map((peer) => ({ label: peer.note?.trim() || peer.displayName, description: peer.userId, peer })),
       { placeHolder: language === "zh" || language === "zh-hant" ? "选择共享对象" : "Choose a sharing peer" }
     );
@@ -282,7 +301,7 @@ export class DeviceSharingService implements vscode.Disposable {
     if (failed?.status === "rejected") {
       throw failed.reason;
     }
-    void vscode.window.showInformationMessage(`已安排迁移 ${peers.length} 个旧 Relay 好友`);
+    void this.editor.window.showInformationMessage(`已安排迁移 ${peers.length} 个旧 Relay 好友`);
   }
 
   private async sendQueuedMigration(direct: PeerSharing, id: string): Promise<void> {
@@ -377,19 +396,21 @@ export class DeviceSharingService implements vscode.Disposable {
     });
   }
 
-  async removePeer(userId: string): Promise<boolean> {
+  async removePeer(userId: string, confirmed = false): Promise<boolean> {
     if (!this.direct?.contacts.some((contact) => contact.profile.userId === userId)) {
-      return this.legacy.removePeer(userId);
+      return this.legacy.removePeer(userId, confirmed);
     }
     const direct = await this.requireDirect();
     if (this.isTrusted(userId) && (await this.openSession(userId)).hasActiveSharing()) {
       throw new Error("请先停止该好友的续期同步并归还借出的账号");
     }
-    const confirm = await vscode.window.showWarningMessage(
-      "删除此好友的直连关系？再次共享需要重新接受邀请。", { modal: true }, "删除好友"
-    );
-    if (confirm !== "删除好友") {
-      return false;
+    if (!confirmed) {
+      const confirm = await this.editor.window.showWarningMessage(
+        "删除此好友的直连关系？再次共享需要重新接受邀请。", { modal: true }, "删除好友"
+      );
+      if (confirm !== "删除好友") {
+        return false;
+      }
     }
     await direct.remove(userId);
     await this.sessions.get(userId)?.dispose();
@@ -406,12 +427,12 @@ export class DeviceSharingService implements vscode.Disposable {
     }
   }
 
-  async resetIdentity(): Promise<void> {
+  async resetIdentity(confirmed = false): Promise<void> {
     if (this.direct?.contacts.length) {
       throw new Error("请先处理已有直连好友关系");
     }
     const previous = this.legacy.getProfile().userId;
-    await this.legacy.resetIdentity();
+    await this.legacy.resetIdentity(confirmed);
     if (this.legacy.getProfile().userId !== previous) {
       await this.stopDirect();
       await this.loadDirect();
@@ -423,7 +444,7 @@ export class DeviceSharingService implements vscode.Disposable {
   setRelayUrl(url: string): Promise<void> { return this.legacy.setRelayUrl(url); }
   configureRelay(): Promise<void> { return this.legacy.configureRelay(); }
   async openManagement(language: DashboardLanguage): Promise<void> {
-    const selection = await vscode.window.showQuickPick([
+    const selection = await this.editor.window.showQuickPick([
       { label: "复制直连邀请", run: () => this.copyDirectInvitation() },
       { label: "粘贴并发送请求", run: () => this.joinDirect() },
       { label: "旧 Relay 共享", run: () => this.legacy.openManagement(language) }
@@ -437,7 +458,7 @@ export class DeviceSharingService implements vscode.Disposable {
       this.directDirectory, () => this.legacy.getProfile(), () => this.legacy.getIdentityKeys(), this.onChanged,
       {
         lookupBackupAddress: (address) => {
-          const configured = vscode.workspace.getConfiguration("codexAccounts")
+          const configured = this.editor.workspace.getConfiguration("codexAccounts")
             .get<Record<string, unknown>>("sharingPeerBackupAddresses", {});
           const backup = configured?.[address];
           return typeof backup === "string" ? backup : undefined;
@@ -455,6 +476,9 @@ export class DeviceSharingService implements vscode.Disposable {
     await this.releasing;
     if (this.disposed || !this.isEnabled()) {
       return undefined;
+    }
+    if (this.options.ownsSharingLease) {
+      return this.options.ownsSharingLease() ? this.direct : undefined;
     }
     if (this.ownership && this.direct) {
       return this.direct;
@@ -593,7 +617,7 @@ export class DeviceSharingService implements vscode.Disposable {
     }
     const session = this.createSession(direct, contact);
     const opening = session.initialize().then(() => {
-      if (this.disposed || !this.ownership || direct !== this.direct) {
+      if (this.disposed || !(this.options.ownsSharingLease?.() ?? this.ownership) || direct !== this.direct) {
         void session.dispose();
         throw new Error("直连已停止");
       }

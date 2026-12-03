@@ -2,6 +2,14 @@
 
 Manager 的 headless runtime 与 VS Code 扩展共用同一个账号索引、凭据文件、Mailbox 私有状态和 Control API。它负责长期运行的 token 续期、Mailbox 自动续期、额度刷新和本地导入收件箱；可选地，它也能在额度窗口 reset 后发送一次极短的无状态对话来启动官方倒计时。它不会启动或接管 Codex app-server，也不会实现无感切号。
 
+## 随 Linux Manager 安装
+
+在存放账号和 Codex 会话的 Linux 主机上安装对应架构的 VSIX。新版 Manager 首次激活时，以当前用户安装或更新 `manager-daemon.service`。VSIX 附带 Node 运行时和所需依赖。服务通过 `systemd --user` 在 VS Code 关闭后继续运行。需要注销后仍继续运行的设备，应保持用户服务管理器常驻。
+
+新版会接管已运行的用户级 Manager 服务，沿用其账号目录、Codex Home 和控制端口。安装器在旧服务空闲时切换，并等待回环控制接口报告运行的是新构建。启动失败时恢复原服务。升级成功后，已有的 `manager-local-usage-refresh.timer` 由 daemon 内的调度取代。
+
+从源码打包时，将 `MANAGER_BUNDLED_NODE_ROOT` 指向与目标机器架构匹配、已解压的 Node.js Linux 发布目录，然后运行 `npm run package:linux`。编译产物与运行时版本一同装入 VSIX。
+
 ## 代理来源
 
 Dashboard 设置页选择的 `codexAccounts.proxyAddress` 会同步到共享私有目录中的
@@ -64,6 +72,22 @@ private 状态；有效的面板设置优先于这个环境变量，daemon 运�
 - `NODE_BIN`：Node 20/22 的绝对路径。
 
 服务应以 `melon` 用户运行。不要让 daemon 和现有 Extension Host 同时绑定同一个 43117 端口；切换前先用临时端口验证 Control API、额度刷新和 Mailbox 状态。
+
+## 定时刷新本机用量
+
+daemon 每天北京时间 00:05 更新本机及按账号用量缓存。启动或唤醒后检查最近一次计划时间，缺少该次统计时补跑一次。失败会保留最近可用缓存并重试。日程与手动刷新共用扫描锁。
+
+### 旧服务的独立 timer
+
+仍运行旧版 daemon 的设备可保留原用户级 timer，供升级前定时刷新。
+
+将 [扫描服务模板](../integrations/manager-runtime/templates/manager-local-usage-refresh.service.template) 填好后保存为 `~/.config/systemd/user/manager-local-usage-refresh.service`。沿用 daemon 的 `PRIVATE_ROOT`、`CODEX_HOME` 和 `NODE_BIN`。将 `USAGE_REFRESH_ENTRY` 指向部署目录下编译后的 `out/runtime/refreshLocalUsage.js`。将 [定时器](../integrations/manager-runtime/templates/manager-local-usage-refresh.timer) 放在同一目录。
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now manager-local-usage-refresh.timer
+systemctl --user list-timers manager-local-usage-refresh.timer
+```
 
 ## 与现有 Manager 的关系
 

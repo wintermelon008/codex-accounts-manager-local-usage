@@ -33,13 +33,14 @@ const QUOTA_REFRESH_LEASE_WAIT_MS = 30_000;
 export async function refreshImportedAccountQuotaHeadlessly(
   repo: AccountsRepository,
   accountId: string,
-  leaseIsActive: () => boolean = () => true
+  leaseIsActive: () => boolean = () => true,
+  canManagePrimary?: (accountId: string) => boolean
 ): Promise<QuotaRefreshResult> {
   const account = await repo.getAccount(accountId);
   if (!account) {
     throw new Error("account not found");
   }
-  if (account.credentialSync?.role === "primary") {
+  if (account.credentialSync?.role === "primary" && !canManagePrimary?.(accountId)) {
     return { stale: true };
   }
   if (isSub2ApiAccount(account) || !isAutomaticAccount(account)) {
@@ -81,14 +82,15 @@ export async function refreshImportedAccountQuotaHeadlessly(
 export async function refreshAccountQuotaHeadlessly(
   repo: AccountsRepository,
   accountId: string,
-  leaseIsActive: () => boolean = () => true
+  leaseIsActive: () => boolean = () => true,
+  canManagePrimary?: (accountId: string) => boolean
 ): Promise<HeadlessQuotaRefreshOutcome> {
   const account = await repo.getAccount(accountId);
   if (!account) {
     return { accountId, status: "failed", message: "account not found" };
   }
-  if (account.credentialSync?.role === "primary") {
-    return { accountId, status: "skipped", message: "credential sync is managed by the primary extension host" };
+  if (account.credentialSync?.role === "primary" && !canManagePrimary?.(accountId)) {
+    return { accountId, status: "skipped", message: "credential sync is managed by another Manager host" };
   }
   if (isSub2ApiAccount(account) || !isAutomaticAccount(account)) {
     return { accountId, status: "skipped", message: "account does not expose ChatGPT quota" };
@@ -101,7 +103,7 @@ export async function refreshAccountQuotaHeadlessly(
     if (!leaseIsActive()) {
       return { accountId, status: "skipped", message: "quota refresh lease was lost" };
     }
-    const result = await refreshImportedAccountQuotaHeadlessly(repo, accountId, leaseIsActive);
+    const result = await refreshImportedAccountQuotaHeadlessly(repo, accountId, leaseIsActive, canManagePrimary);
     if (!leaseIsActive()) {
       return { accountId, status: "skipped", message: "quota refresh lease was lost" };
     }
@@ -117,7 +119,8 @@ export async function refreshAccountQuotaHeadlessly(
 
 export async function refreshAllQuotasHeadlessly(
   repo: AccountsRepository,
-  accountIds?: readonly string[]
+  accountIds?: readonly string[],
+  canManagePrimary?: (accountId: string) => boolean
 ): Promise<HeadlessQuotaRefreshSummary> {
   const allAccounts = await repo.listAccounts();
   const requestedIds = accountIds === undefined ? undefined : new Set(accountIds);
@@ -128,7 +131,8 @@ export async function refreshAllQuotasHeadlessly(
     ? allAccounts
     : allAccounts.filter((account) => requestedIds.has(account.id));
   const refreshable = requestedAccounts.filter(
-    (account) => isAutomaticAccount(account) && account.credentialSync?.role !== "primary"
+    (account) => isAutomaticAccount(account) &&
+      (account.credentialSync?.role !== "primary" || canManagePrimary?.(account.id))
   );
   const failedAccountIds = requestedAccounts.filter(isSub2ApiAccount).map((account) => account.id);
   const succeededAccountIds: string[] = [];
@@ -144,7 +148,7 @@ export async function refreshAllQuotasHeadlessly(
         if (!leaseIsActive()) {
           return;
         }
-        const outcome = await refreshAccountQuotaHeadlessly(repo, account.id, leaseIsActive);
+        const outcome = await refreshAccountQuotaHeadlessly(repo, account.id, leaseIsActive, canManagePrimary);
         if (outcome.status === "refreshed") {
           succeeded += 1;
           succeededAccountIds.push(account.id);

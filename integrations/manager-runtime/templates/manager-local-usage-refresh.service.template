@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh local Codex Accounts Manager usage
+
+[Service]
+Type=oneshot
+Environment="CODEX_ACCOUNTS_PRIVATE_DIR={{PRIVATE_ROOT}}"
+Environment="CODEX_HOME={{CODEX_HOME}}"
+ExecStart="{{NODE_BIN}}" "{{USAGE_REFRESH_ENTRY}}"
+NoNewPrivileges=true
+PrivateTmp=true

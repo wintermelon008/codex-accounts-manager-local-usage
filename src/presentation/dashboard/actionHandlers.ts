@@ -29,7 +29,7 @@ import { startQuotaCountdownForAccount } from "../../application/accounts/quotaC
 import { buildCodexImportFile } from "../../codex/authFile";
 import type { HotSwitchRuntimeRepairResult } from "../../codex";
 import { clearStaleCodexSessionLocks } from "../../sessions";
-import type { DeviceSharingService } from "../../sharing";
+import type { ManagerSharingController } from "../../sharing";
 import {
   getDashboardProxyAddress,
   getDashboardProxyAddresses,
@@ -51,7 +51,7 @@ export type DashboardActionContext = {
   oauth: DashboardOAuthCoordinator;
   announcements: AnnouncementService;
   getAnnouncementOptions: () => AnnouncementOptions;
-  accountSharing?: DeviceSharingService;
+  accountSharing?: ManagerSharingController;
   requestQuotaCountdownAfterManualReset?: (accountId: string) => void;
 };
 

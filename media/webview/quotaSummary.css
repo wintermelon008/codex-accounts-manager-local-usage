@@ -5216,12 +5216,24 @@ html[data-theme="auto"] body.vscode-light .settings-inline-toggle-thumb {
   gap: 8px;
   min-width: 0;
 }
+.local-usage-refresh-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .local-usage-refresh-btn {
   flex: 0 0 auto;
   min-height: 28px;
   padding: 4px 9px;
   border-radius: 9px;
   font-size: 11px;
+}
+.local-usage-next-refresh {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 .local-usage-freshness {
   max-width: 280px;

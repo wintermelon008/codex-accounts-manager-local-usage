@@ -18,6 +18,8 @@ import { SessionHub, type SessionKind, type SessionListFilter, type SessionRegis
 import { normalizeLocalImportAccounts } from "./localImportProtocol";
 import type { LocalUsageAnalyticsService } from "../services/localUsageAnalytics";
 import type { DashboardLocalUsageDayModelViewModel, DashboardLocalUsageTokenTotals } from "../domain/dashboard/types";
+import type { DailyUsageRefreshStatus } from "../runtime/dailyUsageRefresh";
+import type { DaemonSharingView } from "../sharing/daemonSharingProtocol";
 import {
   accountConcurrencyTracker,
   getPersistedAccountConcurrencySnapshot,
@@ -178,8 +180,22 @@ export type ManagerControlServerOptions = {
   getCodexExecProviderConfig?: () => Promise<CodexExecProviderConfig>;
   getProxySettings?: () => Promise<ManagerControlProxySettings>;
   getDeactivatedMailboxEmails?: () => readonly string[];
+  daemonStatus?: () => ManagerDaemonStatus;
+  refreshLocalUsage?: () => Promise<void>;
+  sharing?: {
+    getView(): DaemonSharingView;
+    configure(input: unknown): Promise<void>;
+    dispatch(input: unknown): Promise<unknown>;
+  };
   onAccountConcurrencyChanged?: (activity: AccountSessionActivity, snapshot?: AccountConcurrencySnapshot) => void;
   now?: () => number;
+};
+
+export type ManagerDaemonStatus = {
+  build?: string;
+  ready: boolean;
+  sharing: boolean;
+  dailyUsage: DailyUsageRefreshStatus;
 };
 
 export type ManagerControlServerAddress = {
@@ -270,6 +286,42 @@ export class ManagerControlServer {
     const url = new URL(request.url ?? "/", `http://${CONTROL_HOST}`);
     if (request.method === "GET" && url.pathname === "/healthz") {
       sendJson(response, 200, { ok: true, service: "codex-accounts-manager", api: "manager-control" });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === `${CONTROL_API_PREFIX}/daemon` && this.options.daemonStatus) {
+      sendJson(response, 200, this.options.daemonStatus());
+      return;
+    }
+
+    const sharing = this.options.sharing;
+    if (sharing && url.pathname === `${CONTROL_API_PREFIX}/sharing` && request.method === "GET") {
+      sendJson(response, 200, sharing.getView());
+      return;
+    }
+    if (sharing && request.method === "POST" &&
+        (url.pathname === `${CONTROL_API_PREFIX}/sharing/actions` ||
+         url.pathname === `${CONTROL_API_PREFIX}/sharing/preferences`)) {
+      try {
+        const body = await readJsonBody(request);
+        const result = url.pathname.endsWith("/preferences")
+          ? await sharing.configure(body)
+          : await sharing.dispatch(body);
+        sendJson(response, 200, { result, view: sharing.getView() });
+      } catch (error) {
+        sendJson(response, 400, { error: getErrorMessage(error) });
+      }
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === `${CONTROL_API_PREFIX}/usage/refresh-local` &&
+        this.options.refreshLocalUsage) {
+      try {
+        await this.options.refreshLocalUsage();
+        sendJson(response, 200, { ok: true });
+      } catch (error) {
+        sendJson(response, 503, { error: getErrorMessage(error) });
+      }
       return;
     }
 

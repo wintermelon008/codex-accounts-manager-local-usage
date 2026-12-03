@@ -8,6 +8,7 @@ export const ACCOUNT_USAGE_STATE_FILE_NAME = "shared-account-usage-v1.json" as c
 export type AccountUsageState = {
   schema: typeof ACCOUNT_USAGE_STATE_SCHEMA;
   pendingRequests: AccountUsagePendingRequest[];
+  queuedRefreshSyncIds?: string[];
   sources: AccountUsageSource[];
 };
 
@@ -83,6 +84,9 @@ function normalizeAccountUsageState(value: unknown): AccountUsageState {
     pendingRequests: Array.isArray(candidate.pendingRequests)
       ? candidate.pendingRequests.filter(isPendingRequest).slice(-64)
       : [],
+    queuedRefreshSyncIds: Array.isArray(candidate.queuedRefreshSyncIds)
+      ? Array.from(new Set(candidate.queuedRefreshSyncIds.filter((id) => typeof id === "string")))
+      : undefined,
     sources: Array.isArray(candidate.sources) ? candidate.sources.filter(isUsageSource).slice(-64) : []
   };
 }

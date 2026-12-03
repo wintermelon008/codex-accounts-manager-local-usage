@@ -70,11 +70,12 @@ const REGISTRATION_CLIPBOARD_MESSAGES = {
 };
 
 class MailboxIntegration {
-  constructor(vscode, context, api, { providers, exchangeRateStore, exchangeRateFetch, onEnabledChanged } = {}) {
+  constructor(vscode, context, api, { providers, exchangeRateStore, exchangeRateFetch, onEnabledChanged, backgroundManaged } = {}) {
     this.vscode = vscode;
     this.context = context;
     this.api = api;
     this.onEnabledChanged = typeof onEnabledChanged === "function" ? onEnabledChanged : undefined;
+    this.backgroundManaged = backgroundManaged;
     this.events = new vscode.EventEmitter();
     this.providerInstances = providers ?? [
       new Eight92Provider().asProvider(),
@@ -461,7 +462,8 @@ class MailboxIntegration {
   }
 
   scheduleAutomaticRenewalScan() {
-    if (this.disposed || !this.mailboxEnabled || !this.pool.isLoaded() || this.automaticRenewalScanTimer) {
+    if (this.disposed || this.backgroundManaged?.() || !this.mailboxEnabled || !this.pool.isLoaded() ||
+        this.automaticRenewalScanTimer) {
       return;
     }
     const now = Date.now();
@@ -477,7 +479,7 @@ class MailboxIntegration {
   }
 
   async runAutomaticRenewalScan(now = Date.now()) {
-    if (this.disposed || !this.mailboxEnabled || !this.pool.isLoaded()) {
+    if (this.disposed || this.backgroundManaged?.() || !this.mailboxEnabled || !this.pool.isLoaded()) {
       return { operation: "automatic-renewal", results: [], stopped: false };
     }
     if (this.automaticRenewalScanPromise) {

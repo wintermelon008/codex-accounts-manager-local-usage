@@ -26,7 +26,7 @@ import {
   refreshSingleQuotaSafely
 } from "./quota";
 import { handleCodexAppRestartPreference, promptWindowReloadForAccount } from "./switchEffects";
-import type { DeviceSharingService } from "../../sharing";
+import type { ManagerSharingController } from "../../sharing";
 import { removeSeamlessSwitchPriorityAccount } from "../../presentation/dashboard/accountPriority";
 const REFRESH_ALL_SILENT_CONCURRENCY = 1;
 const REFRESH_ALL_MANUAL_CONCURRENCY = 2;
@@ -40,7 +40,7 @@ export class AccountsCommandService {
     private readonly view: RefreshView,
     private readonly hotSwitchRuntime: CodexHotSwitchRuntime,
     private readonly resetSeamlessSwitchRuntime?: () => void | Promise<void>,
-    private readonly accountSharing?: DeviceSharingService,
+    private readonly accountSharing?: ManagerSharingController,
     private readonly requestQuotaCountdownAfterManualReset?: (accountId: string) => void
   ) {}
 

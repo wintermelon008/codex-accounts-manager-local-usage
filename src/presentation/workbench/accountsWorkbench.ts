@@ -100,7 +100,10 @@ import {
   type SeamlessUsageLimitMonitor
 } from "./schedulerRegistration";
 import { registerWakeupScheduler } from "./wakeupRegistration";
-import { DeviceSharingService } from "../../sharing";
+import { DeviceSharingService, type ManagerSharingController } from "../../sharing";
+import { SHARING_ENABLED_KEY } from "../../sharing/sharingHost";
+import { ensureManagedDaemon } from "../../runtime/managedDaemonInstall";
+import { DaemonSharingClient, readSharingPreferences } from "./daemonSharingClient";
 import { persistOAuthAccount } from "../../application/accounts/oauthImport";
 import { SessionHub, resolveSessionRegistryPath } from "../../sessions";
 import {
@@ -130,7 +133,8 @@ export class AccountsWorkbench {
   private readonly integrationHost: ManagerIntegrationHost;
   private readonly mailboxIntegration: MailboxIntegrationHandle;
   private readonly accountSharingSetting: vscode.Disposable;
-  private readonly accountSharing: DeviceSharingService;
+  private accountSharing: ManagerSharingController;
+  private managedDaemon = false;
   /** Mailbox only needs to reread credentials for new or changed accounts. */
   private readonly managedAccountTokenCache = new Map<
     string,
@@ -160,26 +164,7 @@ export class AccountsWorkbench {
     this.accountSharing = new DeviceSharingService(context, this.repo, () => {
       void refreshQuotaSummaryPanel();
     }, {
-      switchAway: async (accountId) => {
-        const candidates = (await this.repo.listAccounts()).filter(
-          (candidate) =>
-            candidate.id !== accountId &&
-            !candidate.isHidden &&
-            !isSub2ApiAccount(candidate) &&
-            candidate.sharing?.direction !== "outgoing" &&
-            candidate.sharing?.direction !== "incoming"
-        );
-        const candidate = candidates.find((item) => item.balancePoolEnabled) ?? candidates[0];
-        if (!candidate) {
-          return false;
-        }
-        const outcome = await this.switchRuntimeAccount(
-          candidate.id,
-          { gracePeriodMs: 0, longTurnPolicy: "defer" },
-          "automatic"
-        );
-        return outcome.status === "switched";
-      }
+      switchAway: (accountId) => this.switchAwayFromSharedAccount(accountId)
     });
     this.refreshCoordinator = new WorkbenchRefreshCoordinator(context, this.repo, this.statusBar);
     const refreshAccountConcurrency = (activity: AccountSessionActivity, snapshot?: AccountConcurrencySnapshot) => {
@@ -260,7 +245,8 @@ export class AccountsWorkbench {
     this.mailboxIntegration = createMailboxIntegration(
       context,
       this.integrationHost.api,
-      (enabled) => writeManagerMailboxEnabled(this.privateStatePaths.root, enabled)
+      (enabled) => writeManagerMailboxEnabled(this.privateStatePaths.root, enabled),
+      () => this.managedDaemon
     );
     this.accountSharingSetting = this.integrationHost.registerFeatureSetting({
       id: "account-sharing",
@@ -392,8 +378,16 @@ export class AccountsWorkbench {
     await measureStep("repo.init", async () => {
       await this.repo.init();
     });
+    await measureStep("daemon.ensure", () => this.initializeManagedDaemon());
     await measureStep("accountSharing.init", async () => {
-      await this.accountSharing.initialize();
+      try {
+        await this.accountSharing.initialize();
+      } catch (error) {
+        if (!this.managedDaemon) {
+          throw error;
+        }
+        console.warn("[codexAccounts] could not load daemon sharing view:", getErrorMessage(error));
+      }
       if (this.accountSharing.isEnabled()) {
         this.accountSharing.start();
       }
@@ -509,6 +503,9 @@ export class AccountsWorkbench {
       this.context.subscriptions.push(this.seamlessUsageLimitMonitor);
     });
     await measureStep("registerTokenRefreshScheduler", () => {
+      if (this.managedDaemon) {
+        return;
+      }
       this.context.subscriptions.push(
         registerTokenRefreshScheduler({
           context: this.context,
@@ -534,7 +531,7 @@ export class AccountsWorkbench {
       }
     });
     const localImportInbox = this.localImportInbox;
-    if (localImportInbox) {
+    if (localImportInbox && !this.managedDaemon) {
       await measureStep("localImportInbox.start", () => localImportInbox.start());
     }
     await measureStep("statusBar.refresh", async () => {
@@ -591,7 +588,9 @@ export class AccountsWorkbench {
     this.authRevokedAccountIds.clear();
     this.refreshCoordinator.dispose();
     this.hotSwitchRuntime.dispose();
-    this.accountSharing.dispose();
+    void Promise.resolve(this.accountSharing.dispose()).catch((error: unknown) => {
+      console.warn("[codexAccounts] sharing disposal failed:", getErrorMessage(error));
+    });
     this.accountSharingSetting.dispose();
     this.mailboxIntegration.dispose();
     this.localImportInbox?.dispose();
@@ -604,6 +603,59 @@ export class AccountsWorkbench {
 
   getIntegrationApi(): CodexAccountsIntegrationApi {
     return this.integrationHost.api;
+  }
+
+  private async initializeManagedDaemon(): Promise<void> {
+    if (this.context.extensionMode !== vscode.ExtensionMode.Production || !isExternalControlEnabled()) {
+      return;
+    }
+    const state = await ensureManagedDaemon({
+      extensionRoot: this.context.extensionUri.fsPath,
+      privateRoot: this.privateStatePaths.root,
+      port: getExternalControlPort(),
+      sharingEnabled: this.context.globalState.get<boolean>(SHARING_ENABLED_KEY, true),
+      sharingPreferences: readSharingPreferences(),
+      repo: this.repo,
+      control: this.managerControlClient
+    }).catch((error: unknown) => {
+      console.warn("[codexAccounts] could not reconcile background Manager service:", getErrorMessage(error));
+      return this.managerControlClient.readDaemonStatus();
+    });
+    if (state?.ready && state.sharing) {
+      this.managedDaemon = true;
+      this.accountSharing = new DaemonSharingClient(
+        this.context,
+        this.managerControlClient,
+        this.repo,
+        () => {
+          this.repo.invalidateExternalStateCaches({ invalidateTokens: false });
+          void refreshQuotaSummaryPanel();
+        },
+        (accountId) => this.switchAwayFromSharedAccount(accountId),
+        this.privateStatePaths.root
+      );
+    }
+  }
+
+  private async switchAwayFromSharedAccount(accountId: string): Promise<boolean> {
+    const candidates = (await this.repo.listAccounts()).filter(
+      (candidate) =>
+        candidate.id !== accountId &&
+        !candidate.isHidden &&
+        !isSub2ApiAccount(candidate) &&
+        candidate.sharing?.direction !== "outgoing" &&
+        candidate.sharing?.direction !== "incoming"
+    );
+    const candidate = candidates.find((item) => item.balancePoolEnabled) ?? candidates[0];
+    if (!candidate) {
+      return false;
+    }
+    const outcome = await this.switchRuntimeAccount(
+      candidate.id,
+      { gracePeriodMs: 0, longTurnPolicy: "defer" },
+      "automatic"
+    );
+    return outcome.status === "switched";
   }
 
   private async refreshQuotasThroughDaemon(accountIds: readonly string[]): Promise<boolean> {

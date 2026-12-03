@@ -17,7 +17,9 @@ export class HeadlessTokenRefreshScheduler {
 
   constructor(
     private readonly repo: AccountsRepository,
-    private readonly intervalMs: number
+    private readonly intervalMs: number,
+    private readonly canRenewPrimary?: (accountId: string) => boolean,
+    private readonly isEnabled?: () => boolean
   ) {}
 
   start(): void {
@@ -36,7 +38,7 @@ export class HeadlessTokenRefreshScheduler {
   }
 
   async runNow(): Promise<void> {
-    if (this.disposed || this.inFlight) {
+    if (this.disposed || this.inFlight || this.isEnabled?.() === false) {
       return this.inFlight;
     }
     const task = this.runSweep();
@@ -80,10 +82,9 @@ export class HeadlessTokenRefreshScheduler {
     if (
       account.sharing?.direction === "outgoing" ||
       account.credentialSync?.role === "follower" ||
-      account.credentialSync?.role === "primary"
+      (account.credentialSync?.role === "primary" && !this.canRenewPrimary?.(account.id))
     ) {
-      // Credential-sync roles are managed by the Extension Host publisher;
-      // the headless daemon must not rotate a primary token without publishing it.
+      // Only the host running the sharing publisher can renew a primary.
       return;
     }
 
@@ -138,6 +139,11 @@ export class HeadlessTokenRefreshScheduler {
       });
       console.warn(`[codexAccounts] daemon token refresh failed for ${account.email}: ${message}`);
     }
+  }
+
+  async stop(): Promise<void> {
+    this.dispose();
+    await this.inFlight?.catch(() => undefined);
   }
 }
 

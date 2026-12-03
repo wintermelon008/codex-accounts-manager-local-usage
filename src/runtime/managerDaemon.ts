@@ -28,6 +28,8 @@ import { HeadlessQuotaCountdownScheduler } from "./quotaCountdownScheduler";
 import { configureHeadlessNetworkDebug } from "../utils/networkDebug";
 import { readManagerAutomationSettings } from "../infrastructure/config/managerAutomationSettings";
 import { readManagerMailboxEnabled } from "../infrastructure/config/managerMailboxSettings";
+import { DaemonSharing } from "./daemonSharing";
+import { DailyUsageRefresh } from "./dailyUsageRefresh";
 
 const CONTROL_HOST = "127.0.0.1" as const;
 const DEFAULT_PORT = 43117;
@@ -48,6 +50,8 @@ export type ManagerDaemonConfig = {
   autoStartQuotaCountdown: boolean;
   quotaCountdownCheckIntervalMs: number;
   debugNetwork: boolean;
+  build?: string;
+  managedSharing?: boolean;
 };
 
 export function resolveManagerDaemonConfig(
@@ -99,7 +103,9 @@ export function resolveManagerDaemonConfig(
     mailboxScanIntervalMs: mailboxSeconds * 1000,
     autoStartQuotaCountdown: env["MANAGER_DAEMON_AUTO_START_QUOTA_COUNTDOWN"] === "1",
     quotaCountdownCheckIntervalMs: quotaCountdownSeconds * 1000,
-    debugNetwork: env["MANAGER_DAEMON_DEBUG_NETWORK"] === "1"
+    debugNetwork: env["MANAGER_DAEMON_DEBUG_NETWORK"] === "1",
+    build: env["MANAGER_DAEMON_BUILD"]?.trim() || undefined,
+    managedSharing: env["MANAGER_DAEMON_MANAGED_SHARING"] === "1"
   };
 }
 
@@ -109,6 +115,8 @@ export class ManagerDaemon {
   private readonly accountStateStore: NodeJsonKeyValueStore;
   private readonly managerControlServer: ManagerControlServer;
   private readonly usage: LocalUsageAnalyticsService;
+  private readonly dailyUsage: DailyUsageRefresh;
+  private readonly sharing?: DaemonSharing;
   private readonly localImportInbox: LocalImportInbox;
   private readonly tokenScheduler: HeadlessTokenRefreshScheduler;
   private mailbox: MailboxDaemonService | undefined;
@@ -121,6 +129,7 @@ export class ManagerDaemon {
   private appliedMailboxEnabled: boolean | undefined;
   private mailboxSyncPromise: Promise<void> | undefined;
   private started = false;
+  private ready = false;
   private stopping = false;
 
   constructor(private readonly config: ManagerDaemonConfig) {
@@ -133,15 +142,35 @@ export class ManagerDaemon {
       globalStoragePath: config.privateRoot,
       backgroundRefreshEnabled: true
     });
+    this.dailyUsage = new DailyUsageRefresh(new LocalUsageAnalyticsService({
+      globalStoragePath: config.privateRoot,
+      backgroundRefreshEnabled: false
+    }));
+    if (config.managedSharing) {
+      this.sharing = new DaemonSharing(config.privateRoot, this.repo);
+    }
     this.localImportInbox = new LocalImportInbox(this.repo, () => undefined, {
       queuePath: path.join(config.privateRoot, "import-inbox"),
       refreshQuota: refreshImportedAccountQuotaHeadlessly
     });
-    this.tokenScheduler = new HeadlessTokenRefreshScheduler(this.repo, config.tokenRefreshIntervalMs);
+    this.tokenScheduler = new HeadlessTokenRefreshScheduler(
+      this.repo,
+      config.tokenRefreshIntervalMs,
+      (accountId) => this.sharing?.canRenewPrimary(accountId) === true,
+      () => this.sharing?.isTokenRefreshEnabled() !== false
+    );
     this.managerControlServer = new ManagerControlServer({
       repo: this.repo,
       usage: this.usage,
-      refreshQuotas: (accountIds) => refreshAllQuotasHeadlessly(this.repo, accountIds),
+      daemonStatus: () => ({
+        build: config.build,
+        ready: this.ready,
+        sharing: Boolean(this.sharing),
+        dailyUsage: this.dailyUsage.status()
+      }),
+      refreshLocalUsage: () => this.dailyUsage.refresh(),
+      sharing: this.sharing,
+      refreshQuotas: (accountIds) => this.refreshQuotas(accountIds),
       enqueueImport: (accounts) => enqueueLocalImportJob(accounts, this.localImportInboxPath()),
       getImportStatus: (jobId) => readLocalImportStatus(jobId, this.localImportInboxPath()),
       getAccountHealth: async (account) => {
@@ -204,6 +233,8 @@ export class ManagerDaemon {
       initAccountStatePersistence(this.accountStateStore);
       configureTokenAutomation(true, this.config.tokenRefreshIntervalMs, 5 * 60);
       await this.repo.init();
+      await this.managerControlServer.start(this.config.port, this.config.token);
+      await this.sharing?.start();
       await this.syncMailboxEnabled(true);
       await this.localImportInbox.start();
       await this.syncQuotaCountdownAutomation(true);
@@ -224,7 +255,8 @@ export class ManagerDaemon {
         void this.syncQuotaCountdownAutomation();
       }, AUTOMATION_SETTINGS_REFRESH_INTERVAL_MS);
       this.automationSettingsTimer.unref?.();
-      await this.managerControlServer.start(this.config.port, this.config.token);
+      this.dailyUsage.start();
+      this.ready = true;
       console.info(`[codexAccounts] manager daemon listening on ${CONTROL_HOST}:${this.config.port}`);
     } catch (error) {
       await this.stop().catch(() => undefined);
@@ -234,6 +266,7 @@ export class ManagerDaemon {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.ready = false;
     if (this.proxySelectionTimer) {
       clearInterval(this.proxySelectionTimer);
       this.proxySelectionTimer = undefined;
@@ -246,7 +279,10 @@ export class ManagerDaemon {
       clearInterval(this.quotaTimer);
       this.quotaTimer = undefined;
     }
-    this.tokenScheduler.dispose();
+    this.managerControlServer.dispose();
+    await this.dailyUsage.stop();
+    await this.tokenScheduler.stop();
+    await this.sharing?.stop();
     this.quotaCountdownScheduler?.dispose();
     this.quotaCountdownScheduler = undefined;
     this.appliedQuotaCountdownAutomation = undefined;
@@ -254,7 +290,6 @@ export class ManagerDaemon {
     this.mailbox = undefined;
     this.appliedMailboxEnabled = undefined;
     this.localImportInbox.dispose();
-    this.managerControlServer.dispose();
     this.repo.dispose();
     await flushAccountStates().catch((error) => {
       console.warn(`[codexAccounts] daemon account-state flush failed: ${getErrorMessage(error)}`);
@@ -359,13 +394,17 @@ export class ManagerDaemon {
 
   private async runQuotaSweep(): Promise<void> {
     try {
-      const result = await refreshAllQuotasHeadlessly(this.repo);
+      const result = await this.refreshQuotas();
       console.info(
         `[codexAccounts] daemon quota sweep: total=${result.total}, succeeded=${result.succeeded}, failed=${result.failed}`
       );
     } catch (error) {
       console.warn(`[codexAccounts] daemon quota sweep failed: ${getErrorMessage(error)}`);
     }
+  }
+
+  private refreshQuotas(accountIds?: readonly string[]): ReturnType<typeof refreshAllQuotasHeadlessly> {
+    return refreshAllQuotasHeadlessly(this.repo, accountIds, (accountId) => this.sharing?.canRenewPrimary(accountId) === true);
   }
 
   private localImportInboxPath(): string {

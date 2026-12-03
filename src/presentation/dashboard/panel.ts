@@ -26,7 +26,7 @@ import { handleDashboardSettingUpdate, pickDashboardCodexAppPath } from "./setti
 import { clearDashboardAccountOrder, getDashboardAccountOrder, setDashboardAccountOrder } from "./accountOrder";
 import { clearDashboardAccountScope, setDashboardAccountScope } from "./accountScope";
 import { setSeamlessSwitchPriority } from "./accountPriority";
-import type { DeviceSharingService } from "../../sharing";
+import type { ManagerSharingController } from "../../sharing";
 import { getActiveManagerIntegrationHost } from "../../integrations";
 import { readDashboardSeamlessRuntime, type HotSwitchRuntimeStatusSource } from "./seamlessRuntimeStatus";
 import { getWakeupService } from "../workbench/wakeupRegistration";
@@ -46,7 +46,7 @@ type PublishDashboardSnapshotParams = {
   schedulePublishState: () => void;
   scheduleLocalUsageRefresh?: (nextRefreshAt: number) => void;
   usageAnalytics?: LocalUsageAnalyticsService;
-  accountSharing?: DeviceSharingService;
+  accountSharing?: ManagerSharingController;
   hotSwitchRuntime?: HotSwitchRuntimeStatusSource;
   lastPublishedStateSignature?: string;
   force?: boolean;
@@ -72,6 +72,9 @@ export async function publishDashboardSnapshot(params: PublishDashboardSnapshotP
     ...sharingArgument
   );
   state.wakeup = await getWakeupService()?.snapshot();
+  if (params.accountSharing && "readDaemonStatus" in params.accountSharing) {
+    state.daemon = await params.accountSharing.readDaemonStatus();
+  }
   if (params.hotSwitchRuntime) {
     state.seamlessRuntime = await readDashboardSeamlessRuntime(params.hotSwitchRuntime);
   }
@@ -114,7 +117,7 @@ class DashboardPanelController {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly repo: AccountsRepository,
-    private readonly accountSharing?: DeviceSharingService,
+    private readonly accountSharing?: ManagerSharingController,
     private readonly requestQuotaCountdownAfterManualReset?: (accountId: string) => void,
     private readonly hotSwitchRuntime?: HotSwitchRuntimeStatusSource
   ) {
@@ -368,8 +371,11 @@ class DashboardPanelController {
   }
 
   private async refreshLocalUsage(): Promise<void> {
-    const usageAnalytics = this.getUsageAnalytics();
-    await usageAnalytics.refresh(() => this.schedulePublishState());
+    if (this.accountSharing && "refreshLocalUsage" in this.accountSharing) {
+      await this.accountSharing.refreshLocalUsage();
+    } else {
+      await this.getUsageAnalytics().refresh(() => this.schedulePublishState());
+    }
     await this.publishState(true);
   }
 
@@ -432,7 +438,7 @@ export function getDashboardLocalUsageRefreshDelay(nextRefreshAt: number, now = 
 export function openQuotaSummaryPanel(
   context: vscode.ExtensionContext,
   repo: AccountsRepository,
-  accountSharing?: DeviceSharingService,
+  accountSharing?: ManagerSharingController,
   requestQuotaCountdownAfterManualReset?: (accountId: string) => void,
   hotSwitchRuntime?: HotSwitchRuntimeStatusSource
 ): void {

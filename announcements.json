@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-codex-accounts-0-1-21-l11-direct-sharing",
+      "id": "ann-2026-12-codex-accounts-0-1-21-l12-background-manager",
       "type": "feature",
       "priority": 700,
-      "releaseVersion": "0.1.21-l11",
-      "title": "Codex Accounts Manager 0.1.21-l11 — Direct account sharing",
-      "summary": "Share accounts and sync credentials and usage over independent device connections.",
-      "content": "Open Account Sharing to exchange a direct invitation or migrate existing Relay friends and renewals. Each pair can share accounts in both directions on one connection. A device can use its own SSH backup if the primary address times out.",
+      "releaseVersion": "0.1.21-l12",
+      "title": "Codex Accounts Manager 0.1.21-l12 — Background service",
+      "summary": "The Linux package manages account sharing and daily usage in a user service.",
+      "content": "The packaged Linux runtime upgrades the local daemon when Manager activates. The daemon exchanges credentials and usage while VS Code is closed and refreshes local usage daily at 00:05 Beijing time.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": true,
       "pinned": true,
-      "createdAt": "2026-12-01T12:52:00Z",
+      "createdAt": "2026-12-02T23:57:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "Codex Accounts Manager 0.1.21-l11 — 账号直连共享",
-          "summary": "好友设备可通过独立连接共享账号、续期凭据和用量。",
-          "content": "打开账号共享，可以交换直连邀请，或一键迁移旧 Relay 好友和续期关系。每对设备共用一条连接，双方都可以发起共享。主地址超时后，设备可以切换到自己的 SSH 备用通道。"
+          "title": "Codex Accounts Manager 0.1.21-l12 — 后台服务",
+          "summary": "Linux 后台服务负责凭据、共享用量和每日统计。",
+          "content": "安装 Linux 包并激活新版 Manager 后，扩展会安装或升级本机后台服务。关闭 VS Code 后，后台服务继续同步凭据和用量，每天北京时间 00:05 刷新本机统计。"
         }
       }
     }
