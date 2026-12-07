@@ -69,11 +69,19 @@ test("TOTP manager migrates the legacy PAT to the owner-only config file and kee
       baseUrl: "http://127.0.0.1:8000",
       token: "pat-value"
     });
-    assert.equal((await fs.stat(configFilePath)).mode & 0o777, 0o600);
+    const configFile = await fs.stat(configFilePath);
+    assert.equal(configFile.isFile(), true);
+    if (process.platform !== "win32") {
+      assert.equal(configFile.mode & 0o777, 0o600);
+    }
 
     await manager.unlinkMailbox("mailbox:one");
     assert.deepEqual((await manager.getSummary()).links, {});
-    assert.equal((await fs.stat(configFilePath)).mode & 0o777, 0o600);
+    const updatedFile = await fs.stat(configFilePath);
+    assert.equal(updatedFile.isFile(), true);
+    if (process.platform !== "win32") {
+      assert.equal(updatedFile.mode & 0o777, 0o600);
+    }
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

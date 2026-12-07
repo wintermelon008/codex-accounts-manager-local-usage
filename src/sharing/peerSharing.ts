@@ -400,7 +400,7 @@ export class PeerSharing {
     const send = (address: string): Promise<Response> => fetchWithTimeout(
       `${address}${EXCHANGE_PATH}`, init, 5_000,
       address === primary ? "Manager peer request" : "Manager peer backup request",
-      { bypassProxy: true }
+      { proxy: "direct" }
     );
     let address = first;
     let response: Response;

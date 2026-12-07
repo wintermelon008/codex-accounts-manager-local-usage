@@ -10,7 +10,15 @@ const { fetchWithTimeoutMock } = vi.hoisted(() => ({
 
 vi.mock("../src/utils/network", async () => {
   const actual = await vi.importActual<typeof import("../src/utils/network")>("../src/utils/network");
-  return { ...actual, fetchWithTimeout: fetchWithTimeoutMock };
+  return {
+    ...actual,
+    fetchWithTimeout: (input: string | URL | Request, init?: RequestInit, ...options: unknown[]) => {
+      if (String(input).endsWith("/v1/sharing/me") && !new Headers(init?.headers).has("authorization")) {
+        return Promise.resolve(Response.json({ error: "sharing relay authentication is invalid" }, { status: 401 }));
+      }
+      return fetchWithTimeoutMock(input, init, ...options);
+    }
+  };
 });
 
 vi.mock("../src/auth/tokenRefreshCoordinator", () => ({
@@ -172,9 +180,11 @@ describe("AccountSharingService local identity state", () => {
     };
     expect(localState.version).toBe(1);
     expect(localState.state.profile.userId).toBe(first.getProfile().userId);
-    expect(
-      (await stat(path.join(firstDirectory, "sharing-local-state-v1.json")).then((item) => item.mode)) & 0o777
-    ).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(
+        (await stat(path.join(firstDirectory, "sharing-local-state-v1.json")).then((item) => item.mode)) & 0o777
+      ).toBe(0o600);
+    }
   });
 
   it("repairs owner metadata after a terminal return outlives the sent-transfer listing", async () => {

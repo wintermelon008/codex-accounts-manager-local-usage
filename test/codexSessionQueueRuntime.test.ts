@@ -14,7 +14,7 @@ describe("Manager session queue runtime", () => {
     const currentShim = shim;
     shim = undefined;
     if (currentShim && currentShim.exitCode === null && currentShim.signalCode === null) {
-      currentShim.kill("SIGTERM");
+      currentShim.stdin.end();
       await new Promise<void>((resolve) => currentShim.once("exit", () => resolve()));
     }
     if (temporaryHome) {
@@ -31,7 +31,7 @@ describe("Manager session queue runtime", () => {
     delete environment.AIDECK_DATA_DIR;
     environment.CODEX_HOME = path.join(temporaryHome, "codex-home");
     environment.CODEX_ACCOUNTS_REAL_CLI = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = childProcess.spawn(process.execPath, [path.join(root, "runtime", "codex-app-server-shim.cjs"), "app-server"], {
       cwd: root,
       env: environment,
       stdio: ["pipe", "pipe", "pipe"]

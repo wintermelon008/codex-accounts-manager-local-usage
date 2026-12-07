@@ -20,18 +20,20 @@ function createJwt(exp: number): string {
 
 describe("headless Manager runtime", () => {
   it("parses daemon configuration without inheriting a real private directory", () => {
+    const home = path.join(os.tmpdir(), "manager-runtime-test");
+    const privateRoot = path.join(home, "private");
     const config = resolveManagerDaemonConfig(
       {
-        CODEX_ACCOUNTS_PRIVATE_DIR: "/tmp/manager-runtime-test-private",
+        CODEX_ACCOUNTS_PRIVATE_DIR: privateRoot,
         CODEX_ACCOUNTS_MANAGER_CONTROL_TOKEN: "test-token",
         MANAGER_DAEMON_PORT: "43127",
         MANAGER_DAEMON_QUOTA_REFRESH_MINUTES: "0"
       },
-      "/tmp/manager-runtime-test"
+      home
     );
 
     expect(config).toMatchObject({
-      privateRoot: "/tmp/manager-runtime-test-private",
+      privateRoot,
       port: 43127,
       quotaRefreshIntervalMs: 0,
       token: "test-token"

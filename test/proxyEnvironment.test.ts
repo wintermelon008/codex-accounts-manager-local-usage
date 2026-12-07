@@ -135,7 +135,7 @@ describe("Codex proxy environment", () => {
     try {
       configureCodexProxyEnvironment({ httpProxy: "http://127.0.0.1:1" });
       const globalFetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Extension host proxied fetch"));
-      const response = await fetchWithTimeout(`http://127.0.0.1:${port}`, {}, 1_000, "Backup request", { bypassProxy: true });
+      const response = await fetchWithTimeout(`http://127.0.0.1:${port}`, {}, 1_000, "Backup request", { proxy: "direct" });
       expect(await response.text()).toBe("backup reached");
       expect(globalFetch).not.toHaveBeenCalled();
     } finally {

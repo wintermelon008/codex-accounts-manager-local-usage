@@ -4,13 +4,13 @@
 
 面向 VS Code 的多 Codex 账号管理扩展：导入或 OAuth 添加账号、查看配额、切换当前 `auth.json`，并提供本机用量、实验性无感切号和可选的本地集成。
 
-> 这是本仓库的独立本地版本。本文说明的是 `0.1.21-l13` 本地发布构建。
+> 这是本仓库的独立本地版本。本文说明的是 `0.1.21-l14` 本地发布构建。
 
-本版本包含代理环境、状态栏配额控制、Business/Free 配额解析、认证请求重试、ChatGPT 桌面应用联动、订阅一致性修复，并保留 Dashboard、Mailbox、Gateway 和本机用量功能。
+本版本新增 Relay 自动选路，并改进 Windows 和 macOS 上的本地通信、进程启动和会话锁处理。
 
 ## 三分钟开始
 
-1. 安装本仓库提供或自行构建的 `0.1.21-l13` `.vsix`。
+1. 安装本仓库提供或自行构建的 `0.1.21-l14` `.vsix`。
 2. 从命令面板运行 `Codex Accounts: Add Account via OAuth`，或 `Codex Accounts: Import Current auth.json`。
 3. 运行 `Codex Accounts: Show Quota Summary`，在 Dashboard 中刷新配额、切换账号和管理备份。
 
@@ -64,15 +64,15 @@
 - **内置 Mailbox**：随 Manager VSIX 提供，Dashboard 设置中的“邮箱管理”总开关默认关闭；开启后同时显示邮箱管理和注册助手入口，并启用邮箱查询、注册辅助与后台续期。关闭只停用功能，不删除邮箱凭据、邮件记录或配置。
 - [独立 Sub2API Gateway](docs/integrations/sub2api-gateway.md)：Gateway VSIX 与核心 Manager 可独立安装/停用；Gateway 默认隐藏已保存账号中的“手动 / Gateway”虚拟账号卡片，开启后可在卡片内显示 tracker 用量/估算价格和配置动作，但不伪造 OAuth 账号或进入任何自动账号池。
 - [Manager Gateway](integrations/manager-gateway/README.md)：独立 task/session companion，承载浏览器入口、并行 Codex exec 和额度批次恢复；Workbench 数据由独立数据服务负责；需要 Manager extension 在线。
-- [Manager 账号共享与好友端配置](docs/ACCOUNT_SHARING.md)：基于 Manager 用户 ID、好友接受、加密 Relay、租约期限和自动归还的跨网络共享；包含 Ubuntu/Windows、Tailscale、首次注册令牌和故障排查流程。
+- [Manager 账号共享与好友端配置](docs/ACCOUNT_SHARING.md)：基于 Manager 用户 ID、好友接受、加密 Relay、租约期限和自动归还的跨网络共享；包含 Windows、macOS 和 Ubuntu 的配置、首次注册令牌和故障排查流程。
 
 ## 安装与更新
 
 ### 使用本地版本
 
-Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.21-l13-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
+Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.21-l14-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
 
-从本仓库获得 `codex-account-manager-<version>.vsix`（本地发布版使用 `0.1.21-l13`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
+从本仓库获得 `codex-account-manager-<version>.vsix`（本地发布版使用 `0.1.21-l14`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

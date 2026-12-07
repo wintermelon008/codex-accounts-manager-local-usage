@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -31,16 +31,32 @@ describe("Codex session locks", () => {
     await expect(access(path.join(lockDirectory, "not-a-session.lock"))).resolves.toBeUndefined();
   });
 
-  it("leaves a lock held by another process untouched", async () => {
+  it("leaves an in-use lock in place", async () => {
     const codexHome = await createCodexHome();
     const lockDirectory = path.join(codexHome, "thread-writer-locks");
     const lockPath = path.join(lockDirectory, "01a061dd-2043-7f30-b991-2dccb4feb7cd.lock");
     const readyPath = path.join(codexHome, "writer-ready");
     await writeFile(lockPath, "");
 
-    const writer = spawn("flock", ["--exclusive", lockPath, "--command", `touch ${shellQuote(readyPath)}; sleep 5`], {
-      stdio: "ignore"
-    });
+    if (process.platform === "win32") {
+      const handle = await open(lockPath, "r+");
+      try {
+        await expect(clearStaleCodexSessionLocks(codexHome)).resolves.toEqual({
+          removedSessionIds: [],
+          terminatedSessionIds: [],
+          activeSessionIds: ["01a061dd-2043-7f30-b991-2dccb4feb7cd"]
+        });
+        await expect(access(lockPath)).resolves.toBeUndefined();
+      } finally {
+        await handle.close();
+      }
+      await expect(clearStaleCodexSessionLocks(codexHome)).resolves.toMatchObject({
+        removedSessionIds: ["01a061dd-2043-7f30-b991-2dccb4feb7cd"]
+      });
+      return;
+    }
+
+    const writer = startPosixLockHolder(lockPath, readyPath, "manager-test-lock-holder");
     try {
       await waitForFile(readyPath);
       await expect(clearStaleCodexSessionLocks(codexHome)).resolves.toEqual({
@@ -57,21 +73,14 @@ describe("Codex session locks", () => {
     }
   });
 
-  it("terminates a Codex app-server from another window and removes its lock", async () => {
+  it.skipIf(process.platform === "win32")("terminates a POSIX Codex app-server from another window and removes its lock", async () => {
     const codexHome = await createCodexHome();
     const lockDirectory = path.join(codexHome, "thread-writer-locks");
     const lockPath = path.join(lockDirectory, "01a0641a-6b80-7de8-9f9a-1f5a69ea7c21.lock");
     const readyPath = path.join(codexHome, "writer-ready");
     await writeFile(lockPath, "");
 
-    const writer = spawn(
-      "bash",
-      [
-        "-c",
-        `exec 9>${shellQuote(lockPath)}; flock --exclusive 9; touch ${shellQuote(readyPath)}; exec -a 'codex app-server' sleep 30`
-      ],
-      { stdio: "ignore" }
-    );
+    const writer = startPosixLockHolder(lockPath, readyPath, "codex app-server");
     try {
       await waitForFile(readyPath);
       await expect(
@@ -91,21 +100,14 @@ describe("Codex session locks", () => {
     }
   });
 
-  it("preserves a Codex app-server descended from the current window", async () => {
+  it.skipIf(process.platform === "win32")("preserves a POSIX Codex app-server descended from the current window", async () => {
     const codexHome = await createCodexHome();
     const lockDirectory = path.join(codexHome, "thread-writer-locks");
     const lockPath = path.join(lockDirectory, "01a0641b-6b80-7de8-9f9a-1f5a69ea7c21.lock");
     const readyPath = path.join(codexHome, "writer-ready");
     await writeFile(lockPath, "");
 
-    const writer = spawn(
-      "bash",
-      [
-        "-c",
-        `exec 9>${shellQuote(lockPath)}; flock --exclusive 9; touch ${shellQuote(readyPath)}; exec -a 'codex app-server' sleep 30`
-      ],
-      { stdio: "ignore" }
-    );
+    const writer = startPosixLockHolder(lockPath, readyPath, "codex app-server");
     try {
       await waitForFile(readyPath);
       await expect(clearStaleCodexSessionLocks(codexHome)).resolves.toEqual({
@@ -159,6 +161,16 @@ async function waitForExit(child: ReturnType<typeof spawn>): Promise<void> {
   });
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
+function startPosixLockHolder(lockPath: string, readyPath: string, title: string): ReturnType<typeof spawn> {
+  const script = `
+    use Fcntl qw(LOCK_EX);
+    my ($path, $ready, $title) = @ARGV;
+    open(my $lock, '+<', $path) or die $!;
+    flock($lock, LOCK_EX) or die $!;
+    $0 = $title;
+    open(my $marker, '>', $ready) or die $!;
+    close($marker);
+    sleep 30;
+  `;
+  return spawn("/usr/bin/perl", ["-e", script, lockPath, readyPath, title], { stdio: "ignore" });
 }

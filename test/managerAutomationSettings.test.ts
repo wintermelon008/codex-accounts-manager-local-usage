@@ -30,7 +30,11 @@ describe("shared Manager automation settings", () => {
     await expect(readFile(getManagerAutomationSettingsPath(root), "utf8")).resolves.toContain(
       '"schema":"codex-accounts-manager-automation-settings/v1"'
     );
-    await expect(stat(getManagerAutomationSettingsPath(root))).resolves.toMatchObject({ mode: 0o100600 });
+    const file = await stat(getManagerAutomationSettingsPath(root));
+    expect(file.isFile()).toBe(true);
+    if (process.platform !== "win32") {
+      expect(file.mode & 0o777).toBe(0o600);
+    }
   });
 
   it("returns undefined for missing or malformed state", async () => {

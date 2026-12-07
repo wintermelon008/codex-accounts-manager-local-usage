@@ -1,25 +1,25 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
 const { resolvePrivateStateRoot } = require("../src/private-state.cjs");
 const { resolveTotpConfigFilePath } = require("../src/totp/manager.cjs");
 
 test("Mailbox and 2FAuth resolve into the configured Manager private root", () => {
-  const root = "/srv/manager/private";
+  const root = path.join(os.tmpdir(), "mailbox-manager", "private");
   assert.equal(
-    resolvePrivateStateRoot({ storageUri: { fsPath: "/legacy/global-storage" }, env: {
+    resolvePrivateStateRoot({ storageUri: { fsPath: path.join(os.tmpdir(), "legacy", "global-storage") }, env: {
       CODEX_ACCOUNTS_PRIVATE_DIR: root
     } }),
     root
   );
-  assert.equal(resolveTotpConfigFilePath({ privateRoot: root }), `${root}/mailbox-2fauth.json`);
+  assert.equal(resolveTotpConfigFilePath({ privateRoot: root }), path.join(root, "mailbox-2fauth.json"));
 });
 
 test("Mailbox uses the source checkout private directory during extension development", async () => {
   const fs = require("node:fs/promises");
-  const os = require("node:os");
-  const path = require("node:path");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-manager-mailbox-checkout-"));
   try {
     await fs.mkdir(path.join(root, "private"));
@@ -40,13 +40,15 @@ test("Mailbox uses the source checkout private directory during extension develo
 });
 
 test("Mailbox does not use the replaceable installed Manager extension", () => {
+  const installed = path.join(os.tmpdir(), "installed");
+  const globalStorage = path.join(installed, "data", "User", "globalStorage");
   assert.equal(
     resolvePrivateStateRoot({
-      storageUri: { fsPath: "/installed/data/User/globalStorage/codex-accounts.codex-accounts-mailbox" },
-        managerExtensionRoot: "/installed/extensions/wintermelon.codex-account-manager-0.1.19-dev",
+      storageUri: { fsPath: path.join(globalStorage, "codex-accounts.codex-accounts-mailbox") },
+      managerExtensionRoot: path.join(installed, "extensions", "wintermelon.codex-account-manager-0.1.19-dev"),
       env: {}
     }),
-    "/installed/data/User/globalStorage/wintermelon.codex-account-manager"
+    path.join(globalStorage, "wintermelon.codex-account-manager")
   );
 });
 

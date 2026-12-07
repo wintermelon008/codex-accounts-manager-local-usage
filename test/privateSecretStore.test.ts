@@ -39,7 +39,10 @@ describe("private account credential store", () => {
       await expect(store.getTokens("account-1")).resolves.toBeUndefined();
 
       const stat = await fs.stat(filePath);
-      expect(stat.mode & 0o777).toBe(0o600);
+      expect(stat.isFile()).toBe(true);
+      if (process.platform !== "win32") {
+        expect(stat.mode & 0o777).toBe(0o600);
+      }
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

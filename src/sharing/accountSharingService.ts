@@ -9,7 +9,7 @@ import type {
   DashboardCredentialSyncViewModel,
   DashboardSharingViewModel
 } from "../domain/dashboard/types";
-import { fetchWithTimeout, isRetriableHttpStatus, isRetriableNetworkError, retryWithBackoff } from "../utils/network";
+import { isRetriableHttpStatus, isRetriableNetworkError, retryWithBackoff } from "../utils/network";
 import { importSharedAccountsIntoBalancePool, type BalancePoolQuotaRefresher } from "../application/accounts/importIntoBalancePool";
 import {
   resolveAccountLifetimeTokenUsage,
@@ -67,6 +67,7 @@ import {
   writeAccountUsageState
 } from "./accountUsage";
 import { RelaySshFallbackTunnel, type RelaySshFallbackTransport } from "./relaySshFallback";
+import { RelayConnector } from "./relayConnector";
 import { SHARING_ENABLED_KEY, type SharingContext, type SharingEditor } from "./sharingHost";
 
 const SHARING_STATE_KEY = "codexAccounts.accountSharing.v1";
@@ -165,6 +166,9 @@ export class AccountSharingService implements vscode.Disposable {
   private readonly returnConfirmationTimers = new Map<string, NodeJS.Timeout>();
   private readonly returnConfirmationAttempts = new Map<string, number>();
   private relaySshFallback: RelaySshFallbackTransport | undefined;
+  private readonly relayConnector = new RelayConnector(
+    () => this.editor.workspace.getConfiguration("http").get<string[]>("noProxy", [])
+  );
   private readonly migratedSyncIds = new Set<string>();
   private stateWrite: Promise<void> = Promise.resolve();
 
@@ -3038,12 +3042,7 @@ export class AccountSharingService implements vscode.Disposable {
       headers.set("authorization", `Bearer ${token}`);
     }
     const performRequest = async (baseUrl: string): Promise<T> => {
-      const response = await fetchWithTimeout(
-        `${baseUrl}${path}`,
-        { ...init, headers },
-        SHARING_REQUEST_TIMEOUT_MS,
-        "Sharing Relay request"
-      );
+      const response = await this.relayConnector.request(baseUrl, path, { ...init, headers }, SHARING_REQUEST_TIMEOUT_MS);
       const body = (await response.json().catch(() => undefined)) as { error?: unknown } | undefined;
       if (!response.ok) {
         const detail = typeof body?.error === "string" ? body.error : `Sharing Relay returned HTTP ${response.status}`;

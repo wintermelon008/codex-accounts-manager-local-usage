@@ -12,15 +12,15 @@ import {
 
 describe("private state paths", () => {
   it("uses the explicit absolute directory for every private path", () => {
-    const root = "/srv/manager/private";
+    const root = path.join(os.tmpdir(), "manager", "private");
     const paths = getPrivateStatePaths(undefined, { CODEX_ACCOUNTS_PRIVATE_DIR: root });
 
     expect(paths.root).toBe(root);
-    expect(paths.accountsIndex).toBe(`${root}/accounts-index.json`);
-    expect(paths.accountsSecrets).toBe(`${root}/accounts-secrets.v1.json`);
-    expect(paths.latestSnapshot).toBe(`${root}/manager-state.latest.age`);
-    expect(paths.importInbox).toBe(`${root}/import-inbox`);
-    expect(paths.sessionRegistry).toBe(`${root}/session-registry.json`);
+    expect(paths.accountsIndex).toBe(path.join(root, "accounts-index.json"));
+    expect(paths.accountsSecrets).toBe(path.join(root, "accounts-secrets.v1.json"));
+    expect(paths.latestSnapshot).toBe(path.join(root, "manager-state.latest.age"));
+    expect(paths.importInbox).toBe(path.join(root, "import-inbox"));
+    expect(paths.sessionRegistry).toBe(path.join(root, "session-registry.json"));
   });
 
   it("rejects a relative private directory", () => {
@@ -45,15 +45,17 @@ describe("private state paths", () => {
   });
 
   it("does not use a replaceable installed extension directory", () => {
+    const installation = path.join(os.tmpdir(), "installed");
+    const globalStorage = path.join(installation, "data", "User", "globalStorage", "wintermelon.codex-account-manager");
     expect(
       resolvePrivateStateRoot(
         {
-          extensionUri: { fsPath: "/installed/extensions/wintermelon.codex-account-manager-0.1.19-dev" },
-          globalStorageUri: { fsPath: "/installed/data/User/globalStorage/wintermelon.codex-account-manager" }
+          extensionUri: { fsPath: path.join(installation, "extensions", "wintermelon.codex-account-manager-0.1.19-dev") },
+          globalStorageUri: { fsPath: globalStorage }
         },
         {}
       )
-    ).toBe("/installed/data/User/globalStorage/wintermelon.codex-account-manager");
+    ).toBe(globalStorage);
   });
 
   it("moves legacy global storage into the fork-specific extension ID", async () => {
@@ -172,9 +174,8 @@ describe("private state paths", () => {
   });
 
   it("keeps storage-only test and legacy contexts compatible", () => {
-    expect(resolvePrivateStateRoot({ globalStorageUri: { fsPath: "/tmp/manager-state" } }, {})).toBe(
-      "/tmp/manager-state"
-    );
+    const globalStorage = path.join(os.tmpdir(), "manager-state");
+    expect(resolvePrivateStateRoot({ globalStorageUri: { fsPath: globalStorage } }, {})).toBe(globalStorage);
   });
 
   it("creates host policy and state constraints without overwriting them", async () => {

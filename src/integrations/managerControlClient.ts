@@ -50,7 +50,7 @@ export class ManagerControlClient {
       },
       timeout,
       "Manager daemon control request",
-      { bypassProxy: true }
+      { proxy: "direct" }
     );
     const value: unknown = await response.json().catch(() => undefined);
     if (!response.ok) {

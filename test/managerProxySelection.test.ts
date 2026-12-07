@@ -30,7 +30,11 @@ describe("shared Manager proxy selection", () => {
     await expect(readFile(getManagerProxySelectionPath(root), "utf8")).resolves.toContain(
       '"schema":"codex-accounts-manager-proxy-selection/v1"'
     );
-    await expect(stat(getManagerProxySelectionPath(root))).resolves.toMatchObject({ mode: 0o100600 });
+    const file = await stat(getManagerProxySelectionPath(root));
+    expect(file.isFile()).toBe(true);
+    if (process.platform !== "win32") {
+      expect(file.mode & 0o777).toBe(0o600);
+    }
   });
 
   it("uses no override for the empty Dashboard option", async () => {

@@ -41,8 +41,12 @@ test("mailbox state and credentials are shared through the server extension dire
 
     const metadataFile = await fs.stat(path.join(root, "mailbox-shared-state.v1.json"));
     const secretFile = await fs.stat(path.join(root, "mailbox-shared-secrets.v1.json"));
-    assert.equal(metadataFile.mode & 0o777, 0o600);
-    assert.equal(secretFile.mode & 0o777, 0o600);
+    assert.equal(metadataFile.isFile(), true);
+    assert.equal(secretFile.isFile(), true);
+    if (process.platform !== "win32") {
+      assert.equal(metadataFile.mode & 0o777, 0o600);
+      assert.equal(secretFile.mode & 0o777, 0o600);
+    }
     assert.doesNotMatch(await fs.readFile(path.join(root, "mailbox-shared-state.v1.json"), "utf8"), /server-only-token/u);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
@@ -115,7 +119,11 @@ test("registration assistant records are shared without persisting passwords", a
     assert.equal(records[0].importCodex, true);
     assert.equal(records[1].importCodex, false);
     assert.equal(records[1].mode, "manual-browser");
-    assert.equal((await fs.stat(path.join(root, REGISTRATION_SESSION_FILE))).mode & 0o777, 0o600);
+    const sessionFile = await fs.stat(path.join(root, REGISTRATION_SESSION_FILE));
+    assert.equal(sessionFile.isFile(), true);
+    if (process.platform !== "win32") {
+      assert.equal(sessionFile.mode & 0o777, 0o600);
+    }
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

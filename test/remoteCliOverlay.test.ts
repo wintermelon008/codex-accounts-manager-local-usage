@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { installRemoteCliOverlay, restoreRemoteCliOverlay } from "../src/codex/remoteCliOverlay";
 
-describe("remote Codex CLI overlay", () => {
+describe.skipIf(process.platform === "win32")("POSIX Codex CLI overlay", () => {
   const temporaryDirectories: string[] = [];
 
   afterEach(async () => {

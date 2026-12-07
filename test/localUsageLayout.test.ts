@@ -11,6 +11,10 @@ vi.mock("vscode", () => ({
 
 const projectRoot = path.resolve(__dirname, "..");
 
+function readDashboardStyles(): string {
+  return fs.readFileSync(path.join(projectRoot, "media/webview/quotaSummary.css"), "utf8").replaceAll("\r\n", "\n");
+}
+
 describe("local usage dashboard placement and responsive guards", () => {
   it("removes the overview panel and exposes the compact add-account entry point", () => {
     const main = fs.readFileSync(path.join(projectRoot, "webview-src/dashboard/main.tsx"), "utf8");
@@ -58,7 +62,7 @@ describe("local usage dashboard placement and responsive guards", () => {
   });
 
   it("contains narrow-window layout guards without changing shared account or modal selectors", () => {
-    const stylesheet = fs.readFileSync(path.join(projectRoot, "media/webview/quotaSummary.css"), "utf8");
+    const stylesheet = readDashboardStyles();
 
     expect(stylesheet).toContain("@media (max-width: 1400px)");
     expect(stylesheet).toContain("@media (max-width: 1200px)");
@@ -448,7 +452,7 @@ describe("local usage dashboard placement and responsive guards", () => {
   });
 
   it("anchors the account filter menu to the right in wrapped header layouts", () => {
-    const stylesheet = fs.readFileSync(path.join(projectRoot, "media/webview/quotaSummary.css"), "utf8");
+    const stylesheet = readDashboardStyles();
     const responsiveStyles = stylesheet.slice(stylesheet.indexOf("@media (max-width: 920px) {\n  .header"));
 
     expect(responsiveStyles).toContain(".account-health-filter-menu");

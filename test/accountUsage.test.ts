@@ -54,7 +54,10 @@ describe("shared account usage state", () => {
       sources: [{ syncId: "sync-existing", sourceUserId: "rw_follower_1234567890" }]
     });
     const usageStateStat = await stat(getAccountUsageStatePath(root));
-    expect(usageStateStat.mode & 0o777).toBe(0o600);
+    expect(usageStateStat.isFile()).toBe(true);
+    if (process.platform !== "win32") {
+      expect(usageStateStat.mode & 0o777).toBe(0o600);
+    }
   });
 
   it("ignores malformed persisted state instead of exposing it to the dashboard", async () => {

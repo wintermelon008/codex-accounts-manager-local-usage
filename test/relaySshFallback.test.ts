@@ -123,7 +123,7 @@ describe("Relay SSH fallback transport", () => {
     }
     await expect(request("/v1/sharing/credential-syncs/inbox")).resolves.toEqual({ ok: true });
 
-    expect(directCalls).toBe(5);
+    expect(directCalls).toBe(10);
     expect(fallbackCalls).toBe(1);
     expect(fallback.acquireCalls).toBe(1);
     expect(fallback.releases).toBe(1);
@@ -135,13 +135,20 @@ describe("Relay SSH fallback transport", () => {
     const { service, request } = await createService(fallback);
     let directCalls = 0;
     let fallbackCalls = 0;
-    fetchWithTimeoutMock.mockImplementation(async (input: string | URL | Request) => {
+    let writes = 0;
+    fetchWithTimeoutMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
+      if (init?.method === "PUT") {
+        writes += 1;
+      }
       if (url.startsWith("http://127.0.0.1:43121")) {
         fallbackCalls += 1;
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       directCalls += 1;
+      if (url.endsWith("/v1/sharing/me")) {
+        return Response.json({ error: "sharing relay authentication is invalid" }, { status: 401 });
+      }
       throw new NetworkError("Sharing Relay request timed out after 10s");
     });
 
@@ -156,8 +163,9 @@ describe("Relay SSH fallback transport", () => {
     ).rejects.toThrow("timed out");
     await expect(request("/v1/sharing/credential-syncs/sent")).resolves.toEqual({ ok: true });
 
-    expect(directCalls).toBe(5);
+    expect(directCalls).toBe(10);
     expect(fallbackCalls).toBe(1);
+    expect(writes).toBe(1);
     service.dispose();
   });
 });

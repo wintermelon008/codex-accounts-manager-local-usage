@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-codex-accounts-0-1-21-l13-windows-usage",
+      "id": "ann-2026-12-codex-accounts-0-1-21-l14-relay-desktop",
       "type": "feature",
       "priority": 700,
-      "releaseVersion": "0.1.21-l13",
-      "title": "Account usage on Windows",
-      "summary": "Native Windows devices can report per-account Codex usage to the primary device.",
-      "content": "Account usage is matched to the user and workspace recorded in eligible Codex sessions. Refresh usage on the primary device to retrieve the latest totals, even when hot switching is disabled.",
+      "releaseVersion": "0.1.21-l14",
+      "title": "Automatic Relay connections",
+      "summary": "Manager can choose a working Relay route on Windows and macOS.",
+      "content": "Manager tries a direct connection, its configured proxy, and the VS Code system proxy. It reuses a working route and can switch routes after a network failure when reading sharing status.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": true,
       "pinned": true,
-      "createdAt": "2026-12-03T07:13:00Z",
+      "createdAt": "2026-12-07T16:03:11Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "Windows 账号用量",
-          "summary": "原生 Windows 设备可向主设备回传按账号统计的 Codex 用量。",
-          "content": "Manager 按 Codex 会话记录中的用户和工作区归集用量。在主设备刷新从设备用量，即可查看最新统计。热切换关闭时也可使用。"
+          "title": "Relay 自动连接",
+          "summary": "Manager 可在 Windows 和 macOS 上自动选择可用的 Relay 路径。",
+          "content": "Manager 依次尝试直连、配置的代理和 VS Code 系统代理。成功后沿用可用路径，读取共享状态时遇到网络故障会尝试切换。"
         }
       }
     }

@@ -398,7 +398,10 @@ function buildSemanticResumePrompt(session, attachments = []) {
 
 function runCodexProcess({ binary, args, cwd, env, timeoutSeconds, modelHint, emit, signal }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const isNodeEntrypoint = /\.(?:[cm]?js)$/iu.test(binary);
+    const child = spawn(isNodeEntrypoint ? process.execPath : binary, isNodeEntrypoint ? [binary, ...args] : args, {
+      cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"]
+    });
     let stderr = "";
     let finalResponse = "";
     let threadId;
@@ -406,6 +409,8 @@ function runCodexProcess({ binary, args, cwd, env, timeoutSeconds, modelHint, em
     let settled = false;
     let turnCompleted = false;
     let postTurnGrace;
+    let exitGrace;
+    let finishAfterClose;
     let usage;
 
     const finish = (callback, value) => {
@@ -415,10 +420,23 @@ function runCodexProcess({ binary, args, cwd, env, timeoutSeconds, modelHint, em
       settled = true;
       clearTimeout(timeout);
       clearTimeout(postTurnGrace);
+      clearTimeout(exitGrace);
       signal?.removeEventListener("abort", abort);
       callback(value);
     };
-    const terminateChild = () => {
+    const stopAndFinish = (callback, result) => {
+      if (settled || finishAfterClose) {
+        return;
+      }
+      // Wait briefly for exec to release its working directory before callers
+      // can reuse or remove it. This matters on Windows even after SIGTERM.
+      finishAfterClose = () => finish(callback, result);
+      exitGrace = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+        finishAfterClose();
+      }, 500);
       if (child.exitCode === null && child.signalCode === null) {
         child.kill("SIGTERM");
       }
@@ -428,14 +446,10 @@ function runCodexProcess({ binary, args, cwd, env, timeoutSeconds, modelHint, em
         return;
       }
       if (quotaDetected) {
-        finish(reject, new QuotaExhaustionError("Codex quota exhausted", { threadId, usage }));
-        terminateChild();
+        stopAndFinish(reject, new QuotaExhaustionError("Codex quota exhausted", { threadId, usage }));
         return;
       }
-      const complete = () => {
-        finish(resolve, { threadId, text: finalResponse, usage });
-        terminateChild();
-      };
+      const complete = () => stopAndFinish(resolve, { threadId, text: finalResponse, usage });
       // Codex normally emits item.completed before turn.completed. Keep a
       // short grace period for clients that flush the final agent message
       // immediately after the turn event, then terminate the lingering exec.
@@ -497,6 +511,10 @@ function runCodexProcess({ binary, args, cwd, env, timeoutSeconds, modelHint, em
 
     child.once("close", (exitCode, signalName) => {
       lines.close();
+      if (finishAfterClose) {
+        finishAfterClose();
+        return;
+      }
       if (signal?.aborted) {
         finish(reject, new SessionCancelledError());
         return;

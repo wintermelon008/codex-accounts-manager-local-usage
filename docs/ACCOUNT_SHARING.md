@@ -71,7 +71,9 @@ MANAGER_GATEWAY_HOST="$(tailscale ip -4)" \
 }
 ```
 
-如果设备还配置了 HTTP(S) 代理，Relay URL 的主机名/IP 必须加入该扩展宿主的 `NO_PROXY`/`no_proxy`；Tailscale 地址不应绕到公网代理。例如当前 Vserver Relay 使用 `100.114.125.9`，两端的 `NO_PROXY` 都包含该地址。
+Windows 和 macOS 的 Manager 会先尝试直连 Relay，再尝试 Manager 配置的代理和 VS Code 的系统代理路径。成功后沿用该路径，连接失败时为读取请求切换路径。注册、共享和确认等写入会使用已验证的路径，断线后由原有共享流程处理结果。
+
+如果 Relay 只允许从本机网络或 Tailnet 访问，可以把主机名或 IP 加入 VS Code 的 `http.noProxy`，或扩展宿主的 `NO_PROXY`/`no_proxy`，让 Manager 始终直连。
 
 首次注册时，扩展宿主需要设置：
 
@@ -89,7 +91,7 @@ Docker 必须为每个 Manager 实例使用独立且持久的扩展状态卷。�
 2. 各设备直接在 VS Code 用户设置中改 `codexAccounts.sharingRelayUrl`，然后在 Manager 中立即同步。这个路径会沿用已有设备令牌。共享弹窗的地址设置会清除令牌并走重新注册。若启用了指向旧主机的 SSH fallback，切换前先停用该 fallback。
 3. 用新地址继续处理更新和归还。每组只由一份 Relay 状态接收写入。
 
-## 好友端配置（Ubuntu / Windows）
+## 好友端配置（Windows / macOS / Ubuntu）
 
 好友端安装核心 Manager VSIX 即可使用共享协议。有多个好友时，各自连接托管设备上的同一入口。
 
@@ -103,7 +105,7 @@ http://100.114.125.9:43120
 
 实际配置应使用 Relay 所在设备当前的 Tailscale IP、MagicDNS 名称或管理员提供的 HTTPS 域名。Tailscale IP 可能变化，不要把历史 IP 当作永久配置。
 
-好友的 Ubuntu 和 Windows 设备都必须满足以下条件：
+好友设备都必须满足以下条件：
 
 1. 加入 owner 的 Tailnet，或通过 Tailscale 的设备共享功能获得对 Relay 主机的访问权限；只注册一个完全独立、没有访问 owner Tailnet 的 Tailscale 账号是不够的。
 2. Tailnet ACL 允许好友设备访问 Relay 主机的 TCP `43120` 端口。
@@ -128,24 +130,26 @@ curl.exe --max-time 5 http://100.114.125.9:43120/healthz
 
 成功时健康检查应返回 HTTP 200。若好友不能加入 owner 的 Tailnet，应改为给 Relay 配置公开 HTTPS 域名和反向代理；不要把未经 HTTPS/认证保护的 Gateway 端口直接暴露到公网。
 
+macOS 安装 Tailscale 客户端并登录后，可以在终端运行 `curl --max-time 5 https://<Relay 域名>/healthz`。如果 Relay 配置了 URL 前缀，在前缀后加上 `/healthz`。
+
 ### 2. 安装最新核心 Manager
 
-向好友提供同一份已审阅的 `0.1.21-l9` VSIX，例如：
+Windows 和 macOS 可以安装同一份通用 VSIX。以下命令用 `0.1.21-l14` 文件名举例，安装时使用你下载的版本：
 
 ```text
-codex-account-manager-0.1.21-l9.vsix
+codex-account-manager-0.1.21-l14.vsix
 ```
 
-Ubuntu：
+macOS 和 Ubuntu：
 
 ```bash
-code --install-extension codex-account-manager-0.1.21-l9.vsix --force
+code --install-extension ./codex-account-manager-0.1.21-l14.vsix --force
 ```
 
 Windows PowerShell：
 
 ```powershell
-code --install-extension .\codex-account-manager-0.1.21-l9.vsix --force
+code --install-extension .\codex-account-manager-0.1.21-l14.vsix --force
 ```
 
 也可以在 VS Code 中执行 **Extensions: Install from VSIX…**。安装后必须 reload；如果使用 Remote-SSH，VSIX 必须安装在真正运行 Manager、Codex `auth.json` 和扩展状态的远端扩展宿主，而不是只安装在本地窗口。
@@ -164,14 +168,14 @@ code --install-extension .\codex-account-manager-0.1.21-l9.vsix --force
 
 首次注册需要临时提供 Relay bootstrap token。令牌不要写入 `settings.json`、VSIX、仓库或共享账号凭据中；它只用于首次向 Relay 注册该设备的公钥身份。
 
-Ubuntu/Remote-SSH 推荐写入好友自己的用户级环境文件：
+macOS、Ubuntu 和 Remote-SSH 可以使用 Manager 私有目录下的环境文件：
 
 ```bash
 mkdir -p /absolute/path/to/manager/private
 chmod 700 /absolute/path/to/manager/private
 cat > /absolute/path/to/manager/private/manager-control.env <<'EOF'
 CODEX_ACCOUNTS_SHARING_RELAY_BOOTSTRAP_TOKEN=<owner-提供的首次注册令牌>
-# 只有好友机器存在 HTTP(S) 代理时才必须填写；无代理可省略
+# Relay 只允许直连时填写
 NO_PROXY=100.114.125.9,localhost,127.0.0.1
 EOF
 chmod 600 /absolute/path/to/manager/private/manager-control.env
@@ -185,7 +189,7 @@ $env:NO_PROXY = "100.114.125.9,localhost,127.0.0.1"
 code
 ```
 
-也可以把这两个变量配置为好友本人 Windows 用户的环境变量，然后完全退出并重新启动 VS Code。已经打开的 VS Code 窗口不会自动获得后来新增的环境变量。若好友不使用代理，`NO_PROXY` 不是必填；如果使用代理，Relay 的 Tailscale IP/主机名必须加入 `NO_PROXY`，否则请求可能被错误地送进公网代理。
+也可以把变量配置为好友本人 Windows 用户的环境变量，然后完全退出并重新启动 VS Code。已经打开的 VS Code 窗口不会自动获得后来新增的环境变量。`NO_PROXY` 仅在 Relay 必须直连时需要设置。
 
 首次注册成功后，Manager 会在好友自己的扩展状态目录保存独立的共享 ID、密钥和 Relay mailbox token。此后不需要持续保留 bootstrap token，但不要删除或复制 `sharing-local-state-v1.json`；重新生成 ID 或丢失该文件会导致好友关系需要重新建立。
 
@@ -224,7 +228,7 @@ Relay 为每个同步关系保留一个端到端加密的最新凭据快照和�
 | --- | --- | --- |
 | `healthz` 超时或连接拒绝 | Tailscale 登录、ACL、Relay 主机端口 `43120`、Relay 服务 | 先执行 `tailscale ping vserver`，再执行 `curl .../healthz`；确认好友访问的是当前 Tailscale 地址 |
 | `sharing relay enrollment token is invalid` | bootstrap token 没有传给实际 Extension Host，或 VS Code 未重启 | 关闭并重新启动 VS Code；Ubuntu/Remote-SSH 检查 `manager-control.env`，Windows 检查启动 VS Code 的 PowerShell 环境；不要把 token 放进 settings.json |
-| `Sharing Relay request timed out ... Route: proxy ...` | Relay 地址被代理接管，或 Tailscale 路径/ACL 不可达 | 查看错误中的目标地址和 `NO_PROXY` 匹配结果；将 Relay 主机加入 `NO_PROXY`/`no_proxy`，然后完全重启 VS Code；确认 `43120` 可达；两台 Manager 必须使用同一个 Relay URL |
+| `Relay connection failed (...)` | 尝试过的连接路径都失败了 | 查看错误中各路径的结果，检查 Relay 地址、VPN/Tailscale 权限和代理设置。两台 Manager 必须使用同一个 Relay URL |
 | 能看到好友但收不到共享 | 好友请求是否已接受、接收端 Manager 是否在线、双方是否使用同一 Relay | 在双方共享弹窗中手动执行一次同步，并确认好友关系为已接受；共享包会在接收端下一次轮询处理 |
 | 共享导入提示本地已有账号 | 邮箱或 `accountId` 与好友端已有记录冲突 | Manager 默认拒绝覆盖，先确认好友端是否已有该账号，不要直接删除未备份的本地账号 |
 | 主设备仍显示已共享 | owner 尚未写回最新凭据或网络暂时中断 | 保持双方 Manager 在线等待自动确认；从设备侧已删除本地共享账号，不要重复归还 |

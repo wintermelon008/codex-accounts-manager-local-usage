@@ -1,28 +1,10 @@
 import * as childProcess from "node:child_process";
 import * as http from "node:http";
+import * as net from "node:net";
 import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-
-vi.mock("node:child_process", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:child_process")>();
-  const originalSpawn = actual.spawn;
-  return {
-    ...actual,
-    spawn: ((command, args, options) => {
-      const normalizedOptions = typeof options === "object" && options !== null ? options : {};
-      return originalSpawn(command, args, {
-        ...normalizedOptions,
-        env: {
-          ...process.env,
-          ...(normalizedOptions.env ?? {}),
-          CODEX_ACCOUNTS_PRIVATE_DIR: `/tmp/codex-hot-switch-child-private-${process.pid}`
-        }
-      });
-    }) as typeof actual.spawn
-  };
-});
 
 import {
   CodexHotSwitchBridge,
@@ -32,6 +14,25 @@ import {
   type HotSwitchRefreshRequest
 } from "../src/codex/hotSwitchBridge";
 import { accountConcurrencyTracker } from "../src/application/accounts/accountConcurrency";
+
+function spawnShim(
+  script: string,
+  args: readonly string[],
+  options: childProcess.SpawnOptions
+): childProcess.ChildProcessWithoutNullStreams {
+  const env = { ...process.env, ...options.env };
+  env.CODEX_ACCOUNTS_PRIVATE_DIR = path.join(env.CODEX_HOME!, "manager-private");
+  delete env.AIDECK_DATA_DIR;
+  return childProcess.spawn(process.execPath, [script, ...args], { ...options, env, stdio: "pipe" });
+}
+
+function requestShimShutdown(shim: childProcess.ChildProcessWithoutNullStreams | undefined): void {
+  if (process.platform === "win32") {
+    shim?.stdin.end();
+  } else {
+    shim?.kill("SIGTERM");
+  }
+}
 
 type Message = {
   id?: string;
@@ -89,7 +90,7 @@ describe("CodexHotSwitchBridge", () => {
       return;
     }
     const exited = new Promise<void>((resolve) => currentShim.once("exit", () => resolve()));
-    currentShim.kill("SIGTERM");
+    requestShimShutdown(currentShim);
     await exited;
   });
 
@@ -118,7 +119,7 @@ describe("CodexHotSwitchBridge", () => {
         CODEX_ACCOUNTS_PRIVATE_DIR: runtimeDirectory
       };
       delete environment.CODEX_ACCOUNTS_REAL_CLI;
-      failedShim = childProcess.spawn(shimPath, ["app-server"], {
+      failedShim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: environment,
         stdio: ["pipe", "pipe", "pipe"]
@@ -161,7 +162,7 @@ describe("CodexHotSwitchBridge", () => {
     } }
   ])("observes real-turn results with scoped credentials: $caseName", async ({ error }) => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root, env: { ...process.env, CODEX_ACCOUNTS_REAL_CLI: path.join(root, "test", "fixtures", "fake-codex-app-server.cjs") },
       stdio: ["pipe", "pipe", "pipe"]
     });
@@ -197,7 +198,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -282,7 +283,7 @@ describe("CodexHotSwitchBridge", () => {
     }
   ])("observes real-turn results with scoped credentials: $caseName", async ({ error }) => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -350,7 +351,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -490,7 +491,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("does not count ephemeral aliases but counts subagent threads as separate account concurrency", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -578,7 +579,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("does not let a classified hidden turn block all-conversations exhaustion recovery", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -696,7 +697,7 @@ describe("CodexHotSwitchBridge", () => {
         );
       }
 
-      shim = childProcess.spawn(path.join(firstDirectory, "codex-app-server-shim.cjs"), ["app-server"], {
+      shim = spawnShim(path.join(firstDirectory, "codex-app-server-shim.cjs"), ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -705,7 +706,7 @@ describe("CodexHotSwitchBridge", () => {
       shim.stdin.write(`${JSON.stringify({ id: "owner-initialize", method: "initialize", params: {} })}\n`);
       await messages.next((message) => message.id === "owner-initialize");
 
-      second = childProcess.spawn(path.join(secondDirectory, "codex-app-server-shim.cjs"), ["app-server"], {
+      second = spawnShim(path.join(secondDirectory, "codex-app-server-shim.cjs"), ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -734,7 +735,7 @@ describe("CodexHotSwitchBridge", () => {
         result: { thread: { id: "attached-thread" } }
       });
 
-      third = childProcess.spawn(path.join(thirdDirectory, "codex-app-server-shim.cjs"), ["app-server"], {
+      third = spawnShim(path.join(thirdDirectory, "codex-app-server-shim.cjs"), ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -851,7 +852,7 @@ describe("CodexHotSwitchBridge", () => {
       expect(attachedMessages.all.some((message) => message.id === "approval-1" && !message.method)).toBe(false);
 
       const firstExited = new Promise<void>((resolve) => shim?.once("exit", () => resolve()));
-      shim.kill("SIGTERM");
+      requestShimShutdown(shim);
       await firstExited;
       await waitFor(() => Boolean(second && second.exitCode === null && second.signalCode === null));
 
@@ -871,17 +872,17 @@ describe("CodexHotSwitchBridge", () => {
       });
     } finally {
       if (third && third.exitCode === null && third.signalCode === null) {
-        third.kill("SIGTERM");
+        requestShimShutdown(third);
         await new Promise<void>((resolve) => third?.once("exit", () => resolve()));
       }
       if (second && second.exitCode === null && second.signalCode === null) {
-        second.kill("SIGTERM");
+        requestShimShutdown(second);
         await new Promise<void>((resolve) => second?.once("exit", () => resolve()));
       }
       const first = shim;
       shim = undefined;
       if (first && first.exitCode === null && first.signalCode === null) {
-        first.kill("SIGTERM");
+        requestShimShutdown(first);
         await new Promise<void>((resolve) => first.once("exit", () => resolve()));
       }
       await rm(parentDirectory, { recursive: true, force: true });
@@ -892,7 +893,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -910,7 +911,7 @@ describe("CodexHotSwitchBridge", () => {
     await messages.next((message) => message.method === "turn/started" && message.params?.threadId === "shutdown-thread");
 
     const exited = new Promise<void>((resolve) => shim?.once("exit", () => resolve()));
-    shim.kill("SIGTERM");
+    requestShimShutdown(shim);
     await waitFor(() =>
       messages.all.some(
         (message) => message.method === "turn/completed" && message.params?.turn?.status === "interrupted"
@@ -932,7 +933,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -976,7 +977,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -1033,7 +1034,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -1080,7 +1081,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("clears and disables low-quota observation without affecting later fresh observations", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -1198,7 +1199,7 @@ describe("CodexHotSwitchBridge", () => {
       const runtimeConfigText = await readFile(path.join(runtimeDirectory, "codex-app-server-shim.json"), "utf8");
       expect(runtimeConfigText).not.toContain("real-gateway-key");
 
-      shim = childProcess.spawn(shimPath, ["app-server"], {
+      shim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -1355,7 +1356,7 @@ describe("CodexHotSwitchBridge", () => {
     } finally {
       bridge?.dispose();
       bridge = undefined;
-      shim?.kill("SIGTERM");
+      requestShimShutdown(shim);
       shim = undefined;
       if (!upstreamClosed) {
         await new Promise<void>((resolve) => upstream.close(() => resolve()));
@@ -1410,7 +1411,7 @@ describe("CodexHotSwitchBridge", () => {
         }),
         "utf8"
       );
-      shim = childProcess.spawn(shimPath, ["app-server"], {
+      shim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -1503,7 +1504,7 @@ describe("CodexHotSwitchBridge", () => {
     } finally {
       bridge?.dispose();
       bridge = undefined;
-      shim?.kill("SIGTERM");
+      requestShimShutdown(shim);
       shim = undefined;
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
       await rm(runtimeDirectory, { recursive: true, force: true });
@@ -1543,7 +1544,7 @@ describe("CodexHotSwitchBridge", () => {
         }),
         "utf8"
       );
-      shim = childProcess.spawn(shimPath, ["app-server"], {
+      shim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: {
           ...process.env,
@@ -1595,7 +1596,7 @@ describe("CodexHotSwitchBridge", () => {
     } finally {
       bridge?.dispose();
       bridge = undefined;
-      shim?.kill("SIGTERM");
+      requestShimShutdown(shim);
       shim = undefined;
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
       await rm(runtimeDirectory, { recursive: true, force: true });
@@ -1622,7 +1623,7 @@ describe("CodexHotSwitchBridge", () => {
         }),
         "utf8"
       );
-      shim = childProcess.spawn(shimPath, ["app-server"], {
+      shim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -1675,7 +1676,7 @@ describe("CodexHotSwitchBridge", () => {
     } finally {
       bridge?.dispose();
       bridge = undefined;
-      shim?.kill("SIGTERM");
+      requestShimShutdown(shim);
       shim = undefined;
       await rm(runtimeDirectory, { recursive: true, force: true });
     }
@@ -1719,7 +1720,7 @@ describe("CodexHotSwitchBridge", () => {
         }),
         "utf8"
       );
-      shim = childProcess.spawn(shimPath, ["app-server"], {
+      shim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -1779,7 +1780,7 @@ describe("CodexHotSwitchBridge", () => {
     } finally {
       bridge?.dispose();
       bridge = undefined;
-      shim?.kill("SIGTERM");
+      requestShimShutdown(shim);
       shim = undefined;
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
       await rm(runtimeDirectory, { recursive: true, force: true });
@@ -1817,7 +1818,7 @@ describe("CodexHotSwitchBridge", () => {
         }),
         "utf8"
       );
-      shim = childProcess.spawn(shimPath, ["app-server"], {
+      shim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -1868,7 +1869,7 @@ describe("CodexHotSwitchBridge", () => {
     } finally {
       bridge?.dispose();
       bridge = undefined;
-      shim?.kill("SIGTERM");
+      requestShimShutdown(shim);
       shim = undefined;
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
       await rm(runtimeDirectory, { recursive: true, force: true });
@@ -1892,7 +1893,7 @@ describe("CodexHotSwitchBridge", () => {
         }),
         "utf8"
       );
-      shim = childProcess.spawn(shimPath, ["app-server"], {
+      shim = spawnShim(shimPath, ["app-server"], {
         cwd: root,
         env: process.env,
         stdio: ["pipe", "pipe", "pipe"]
@@ -1935,7 +1936,7 @@ describe("CodexHotSwitchBridge", () => {
       bridge.dispose();
       bridge = undefined;
       shim.stdin.end();
-      shim.kill("SIGTERM");
+      requestShimShutdown(shim);
       await exited;
       const journal = await readFile(path.join(attributionDirectory, `${shim.pid}.jsonl`), "utf8");
       expect(journal).toContain('"th":"thread-a"');
@@ -1949,7 +1950,7 @@ describe("CodexHotSwitchBridge", () => {
       bridge = undefined;
       if (shim && !shim.killed) {
         shim.stdin.end();
-        shim.kill("SIGTERM");
+        requestShimShutdown(shim);
       }
       shim = undefined;
       await rm(runtimeDirectory, { recursive: true, force: true });
@@ -1958,7 +1959,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("lists history across runtime provider IDs without overriding explicit provider filters", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -1990,7 +1991,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("is ready after a successful initialize response without an initialized notification", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2020,7 +2021,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("rolls back both runtime auth and the managed active account when local commit fails", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2079,7 +2080,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("rolls back from an in-memory auth snapshot when the previous account is no longer managed", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2144,7 +2145,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2290,7 +2291,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2421,7 +2422,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("defers a switch after the grace period when an ordinary turn is still active", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2484,7 +2485,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("does not resurrect a completed turn when the turn/start response arrives last", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2516,7 +2517,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("reconciles an already inactive turn and continues the account switch", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2567,7 +2568,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("ignores a missing hidden thread during goal preparation", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2638,7 +2639,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("interrupts and continues an ordinary thread on the new account when explicitly enabled", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2743,7 +2744,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("leaves multi-agent subagent recovery to its parent", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2820,7 +2821,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("resynchronizes a replaced active turn before interrupting and continuing it", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2892,7 +2893,7 @@ describe("CodexHotSwitchBridge", () => {
     { label: "an already inactive turn", command: "test/dropActiveTurn", continuedThreads: 0 }
   ])("releases the old account activity when interrupting $label", async ({ command, continuedThreads }) => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -2956,7 +2957,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("continues a recently quota-exhausted ordinary thread after an emergency switch", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3048,7 +3049,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("does not replay an expired quota-exhaustion batch during a later switch", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3117,7 +3118,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("switches the current managed account and continues after an explicit token_revoked response", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3239,7 +3240,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("cancels only the exhaustion decision when a peer finishes normally and still recovers the stopped thread", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3309,7 +3310,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("does not recreate a canceled exhaustion batch from a delayed terminal failure", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3373,7 +3374,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("marks a batch ready only after every originally active conversation reaches quota exhaustion", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3422,7 +3423,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("continues a quota-exhausted thread when turn/start returns a structured RPC error", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3497,7 +3498,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("captures a terminal usage-limit popup when the structured error code is absent", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3540,7 +3541,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("waits before retrying a model-capacity RPC rejection", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3673,7 +3674,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("lets Manager switch before sending a model-capacity recovery Continue", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3762,7 +3763,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("keeps capacity retries independent and restarts the timer after a retry is rejected", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3856,7 +3857,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("lets an in-flight seamless switch claim a waiting capacity recovery", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3916,7 +3917,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("starts a new capacity timer when the switch continuation is rejected", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -3980,7 +3981,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("does not continue a stale quota failure after newer work starts on the same thread", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -4031,7 +4032,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("pauses and resumes a recently quota-exhausted goal instead of sending an ordinary Continue", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -4117,7 +4118,7 @@ describe("CodexHotSwitchBridge", () => {
 
   it("reactivates a usage-limited goal after an emergency switch without an ordinary Continue", async () => {
     const root = path.resolve(__dirname, "..");
-    shim = childProcess.spawn(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
+    shim = spawnShim(path.join(root, "runtime", "codex-app-server-shim.cjs"), ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -4217,7 +4218,7 @@ describe("CodexHotSwitchBridge", () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
     const fakeCliPath = path.join(root, "test", "fixtures", "fake-codex-app-server.cjs");
-    shim = childProcess.spawn(shimPath, ["app-server"], {
+    shim = spawnShim(shimPath, ["app-server"], {
       cwd: root,
       env: {
         ...process.env,
@@ -4346,6 +4347,17 @@ function createMessageCollector(stream: NodeJS.ReadableStream): {
 }
 
 async function waitForSocket(socketPath: string): Promise<void> {
+  if (process.platform === "win32") {
+    await waitFor(() => new Promise<boolean>((resolve) => {
+      const socket = net.createConnection(socketPath);
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once("error", () => resolve(false));
+    }));
+    return;
+  }
   await waitFor(async () => {
     try {
       const stat = await import("node:fs/promises").then((fs) => fs.stat(socketPath));

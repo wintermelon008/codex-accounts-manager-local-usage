@@ -64,6 +64,10 @@ export async function clearStaleCodexSessionLocks(
       removedSessionIds.push(sessionId);
       continue;
     }
+    if (process.platform === "win32") {
+      activeSessionIds.push(sessionId);
+      continue;
+    }
 
     if (!currentWindowProcessDiscoveryAttempted) {
       currentWindowProcessDiscoveryAttempted = true;
@@ -248,6 +252,18 @@ function isProcessAlive(pid: number): boolean {
 
 async function removeIfUnlocked(lockPath: string): Promise<boolean> {
   try {
+    if (process.platform === "win32") {
+      await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_REMOVE_LOCK], {
+        env: { ...process.env, CODEX_MANAGER_LOCK_PATH: lockPath },
+        windowsHide: true,
+        timeout: 5_000
+      });
+      return true;
+    }
+    if (process.platform === "darwin") {
+      await execFileAsync("/usr/bin/perl", ["-e", MACOS_REMOVE_LOCK, lockPath], { timeout: 5_000 });
+      return true;
+    }
     const unlinkScript =
       "const fs = require('node:fs'); try { fs.unlinkSync(process.argv[1]); } catch (error) { if (error?.code !== 'ENOENT') throw error; }";
     await execFileAsync(
@@ -269,6 +285,46 @@ async function removeIfUnlocked(lockPath: string): Promise<boolean> {
     throw new Error(`Unable to inspect Codex session lock '${lockPath}'`, { cause: error });
   }
 }
+
+// Request an exclusive handle and delete on close so a writer cannot acquire
+// the file between checking for an open handle and removing the lock.
+const WINDOWS_REMOVE_LOCK = `
+$ErrorActionPreference = 'Stop'
+try {
+  $filePath = $env:CODEX_MANAGER_LOCK_PATH
+  if ([IO.File]::GetAttributes($filePath) -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
+  $handle = [IO.FileStream]::new(
+    $filePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None,
+    1, [IO.FileOptions]::DeleteOnClose
+  )
+  $handle.Dispose()
+} catch {
+  $failure = $_.Exception.GetBaseException()
+  $win32Code = $failure.HResult -band 65535
+  if ($win32Code -eq 2 -or $win32Code -eq 3) { exit 0 }
+  if ($win32Code -eq 32 -or $win32Code -eq 33) { exit 1 }
+  [Console]::Error.WriteLine($failure.Message)
+  exit 2
+}
+exit 0
+`;
+
+const MACOS_REMOVE_LOCK = `
+use Fcntl qw(O_RDWR LOCK_EX LOCK_NB);
+use Errno qw(ENOENT EAGAIN EWOULDBLOCK);
+my ($path) = @ARGV;
+if (!sysopen(my $lock, $path, O_RDWR)) {
+  exit 0 if $! == ENOENT;
+  die "open: $!";
+}
+else {
+  if (!flock($lock, LOCK_EX | LOCK_NB)) {
+    exit 1 if $! == EAGAIN || $! == EWOULDBLOCK;
+    die "flock: $!";
+  }
+  unlink($path) or $! == ENOENT or die "unlink: $!";
+}
+`;
 
 function getExitCode(error: unknown): number | undefined {
   const code = getErrorCode(error);

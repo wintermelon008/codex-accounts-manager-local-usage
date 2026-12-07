@@ -789,7 +789,13 @@ export function getHotSwitchSocketPath(extensionHostPid: number): string {
     return `\\\\.\\pipe\\codex-accounts-manager-${extensionHostPid}`;
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : "user";
-  return path.join(os.tmpdir(), `codex-accounts-manager-${uid}`, `${extensionHostPid}.sock`);
+  const directoryName = `codex-accounts-manager-${uid}`;
+  const temporaryDirectory = path.join(os.tmpdir(), directoryName);
+  // Keep this length check in sync with the bundled app-server shim.
+  const directory = Buffer.byteLength(path.join(temporaryDirectory, "0123456789abcdef.sock")) <= 100
+    ? temporaryDirectory
+    : path.join("/tmp", directoryName);
+  return path.join(directory, `${extensionHostPid}.sock`);
 }
 
 function readRuntimeOwnerControlSocketPath(): string | undefined {

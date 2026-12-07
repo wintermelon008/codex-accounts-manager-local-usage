@@ -17,7 +17,7 @@ export async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   timeoutLabel = "Request",
-  options: { bypassProxy?: boolean } = {}
+  options: { proxy?: "direct" | "system" } = {}
 ): Promise<Response> {
   const controller = new AbortController();
   const callerSignal =
@@ -33,7 +33,9 @@ export async function fetchWithTimeout(
   }, timeoutMs);
 
   try {
-    const dispatcher = options.bypassProxy ? directDispatcher : getCodexProxyDispatcher();
+    const dispatcher =
+      options.proxy === "direct" ? directDispatcher :
+      options.proxy === "system" ? undefined : getCodexProxyDispatcher();
     const response = await fetchWithDispatcher(input, {
       ...init,
       signal: controller.signal
@@ -56,7 +58,9 @@ export async function fetchWithTimeout(
     return buffered;
   } catch (error) {
     if (timedOut) {
-      const route = options.bypassProxy ? "direct connection" : getProxyTimeoutContext(input);
+      const route =
+        options.proxy === "direct" ? "direct connection" :
+        options.proxy === "system" ? "system proxy settings" : getProxyTimeoutContext(input);
       throw new NetworkError(formatTimeoutMessage(input, timeoutLabel, timeoutMs, phase, route), {
         code: ErrorCode.NETWORK_ERROR,
         cause: error,
@@ -191,7 +195,7 @@ function getProxyTimeoutContext(input: string | URL | globalThis.Request): strin
   }
   const url = new URL(requestUrl);
   const noProxy = settings.noProxy?.trim();
-  if (noProxy && matchesNoProxy(url.hostname, noProxy)) {
+  if (noProxy && matchesNoProxy(url, noProxy)) {
     return `direct connection because NO_PROXY matches ${url.hostname}`;
   }
   const proxy = url.protocol === "https:" ? settings.httpsProxy : settings.httpProxy;
@@ -204,9 +208,10 @@ function getProxyTimeoutContext(input: string | URL | globalThis.Request): strin
     : `proxy ${safeProxy}; NO_PROXY/no_proxy does not include ${url.hostname} (add it and restart VS Code)`;
 }
 
-function matchesNoProxy(hostname: string, value: string): boolean {
-  const normalizedHost = hostname.toLowerCase().replace(/\.$/u, "");
-  return value.split(",").some((rawToken) => {
+export function matchesNoProxy(url: URL, value: string): boolean {
+  const normalizedHost = url.hostname.toLowerCase().replace(/^\[|\]$/gu, "").replace(/\.$/u, "");
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  return value.split(/[,\s]+/u).some((rawToken) => {
     const token = rawToken.trim().toLowerCase();
     if (!token) {
       return false;
@@ -214,16 +219,25 @@ function matchesNoProxy(hostname: string, value: string): boolean {
     if (token === "*") {
       return true;
     }
-    let hostToken: string = token.includes("://") ? token : (token.split(":", 1)[0] ?? "");
+    const [, host, explicitPort] = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/u.exec(token) ?? [];
+    let hostToken = host ?? token;
+    let portToken = explicitPort ?? "";
     try {
-      hostToken = token.includes("://") ? new URL(token).hostname : hostToken;
+      if (token.includes("://")) {
+        const address = new URL(token);
+        hostToken = address.hostname;
+        portToken = address.port;
+      }
     } catch {
+      return false;
+    }
+    if (portToken && portToken !== port) {
       return false;
     }
     const normalizedToken = hostToken
       .replace(/^\[|\]$/gu, "")
       .replace(/^\*\./u, "")
-      .replace(/^\./u, "");
+      .replace(/^\.|\.$/gu, "");
     return normalizedHost === normalizedToken || normalizedHost.endsWith(`.${normalizedToken}`);
   });
 }

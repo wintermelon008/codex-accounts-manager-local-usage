@@ -3,7 +3,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { resolveDashboardTheme } from "../webview-src/dashboard/theme";
 
-const dashboardStyles = fs.readFileSync(path.join(process.cwd(), "media", "webview", "quotaSummary.css"), "utf8");
+const dashboardStyles = fs.readFileSync(path.join(process.cwd(), "media", "webview", "quotaSummary.css"), "utf8")
+  .replaceAll("\r\n", "\n");
 
 function classList(...classes: string[]) {
   return {

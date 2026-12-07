@@ -112,11 +112,11 @@ export function getCodexAppCandidates(
     case "darwin":
       return [
         "/Applications/ChatGPT.app",
-        path.join(homeDirectory, "Applications", "ChatGPT.app"),
+        path.posix.join(homeDirectory, "Applications", "ChatGPT.app"),
         "/Applications/Codex.app",
         "/Applications/OpenAI Codex.app",
-        path.join(homeDirectory, "Applications", "Codex.app"),
-        path.join(homeDirectory, "Applications", "OpenAI Codex.app")
+        path.posix.join(homeDirectory, "Applications", "Codex.app"),
+        path.posix.join(homeDirectory, "Applications", "OpenAI Codex.app")
       ];
     case "win32":
       return WINDOWS_APP_CANDIDATES;

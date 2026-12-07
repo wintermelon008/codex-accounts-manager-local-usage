@@ -15,6 +15,7 @@ describe("WorktreeManager", () => {
     const stateDir = join(root, ".gateway-state");
     try {
       await execFileAsync("git", ["init", "-q", root]);
+      await execFileAsync("git", ["-C", root, "config", "core.autocrlf", "false"]);
       await writeFile(join(root, "tracked.txt"), "before\n");
       await execFileAsync("git", ["-C", root, "add", "tracked.txt"]);
       await execFileAsync("git", [

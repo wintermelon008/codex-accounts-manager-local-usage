@@ -284,7 +284,9 @@ async function startOwnedRuntime() {
   // Pin the startup credential so a later auth-file change cannot make an
   // already-running child report evidence for a different credential.
   if (!process.env.CODEX_ACCOUNTS_REAL_CLI) runtimeCredential = readStartupCredential();
-  child = spawn(realCliPath, buildRealCliArgs(process.argv.slice(2)), {
+  const args = buildRealCliArgs(process.argv.slice(2));
+  const isNodeEntrypoint = /\.(?:[cm]?js)$/iu.test(realCliPath);
+  child = spawn(isNodeEntrypoint ? process.execPath : realCliPath, isNodeEntrypoint ? [realCliPath, ...args] : args, {
     env: childEnv,
     stdio: ["pipe", "pipe", "pipe"]
   });
@@ -320,15 +322,23 @@ function buildRuntimeOwnerRecord(token) {
     token,
     expiresAt: Date.now() + RUNTIME_OWNER_LEASE_MS,
     controlSocketPath: getControlSocketPath(process.ppid),
-    clientSocketPath: getRuntimeClientSocketPath()
+    clientSocketPath: getRuntimeClientSocketPath(token)
   };
 }
 
-function getRuntimeClientSocketPath() {
+function getRuntimeClientSocketPath(ownerToken = runtimeOwnerToken) {
   if (!runtimeOwnerPath) {
     return undefined;
   }
-  return path.join(runtimeOwnerPath, "app-server-client.sock");
+  if (process.platform === "win32") {
+    return ownerToken ? `\\\\.\\pipe\\codex-accounts-runtime-${ownerToken}` : undefined;
+  }
+  const socket = path.join(runtimeOwnerPath, "app-server-client.sock");
+  if (Buffer.byteLength(socket) <= 100) {
+    return socket;
+  }
+  const ownerId = createHash("sha256").update(runtimeOwnerPath).digest("hex").slice(0, 16);
+  return path.join(path.dirname(getControlSocketPath(process.ppid)), `${ownerId}.sock`);
 }
 
 async function readRuntimeOwnerMetadata() {
@@ -3184,7 +3194,13 @@ function getControlSocketPath(extensionHostPid) {
     return `\\\\.\\pipe\\codex-accounts-manager-${extensionHostPid}`;
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : "user";
-  return path.join(os.tmpdir(), `codex-accounts-manager-${uid}`, `${extensionHostPid}.sock`);
+  const directoryName = `codex-accounts-manager-${uid}`;
+  const temporaryDirectory = path.join(os.tmpdir(), directoryName);
+  // Reserve enough bytes for the longer attached-client socket filename.
+  const directory = Buffer.byteLength(path.join(temporaryDirectory, "0123456789abcdef.sock")) <= 100
+    ? temporaryDirectory
+    : path.join("/tmp", directoryName);
+  return path.join(directory, `${extensionHostPid}.sock`);
 }
 
 function isValidSwitchParams(params) {
