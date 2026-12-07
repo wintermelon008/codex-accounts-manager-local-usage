@@ -160,7 +160,7 @@
           "maximum": 60,
           "multipleOf": 1,
           "default": 10,
-          "markdownDescription": "Minimum interval, in minutes, between automatic follower usage updates sent to the primary device. Cached usage is published only when its revision changes."
+          "markdownDescription": "Minimum interval, in minutes, between cached follower usage updates over direct sharing. Relay followers scan and send usage every 5 minutes."
         },
         "codexAccounts.autoRefreshMinutes": {
           "type": "number",

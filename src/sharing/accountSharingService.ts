@@ -76,6 +76,7 @@ const SHARING_RELAY_TOKEN_SECRET = "codexAccounts.accountSharing.relayToken.v1";
 const SHARING_LOCAL_STATE_VERSION = 1;
 export const SHARING_POLL_INTERVAL_MS = 10_000;
 const ACCOUNT_USAGE_REFRESH_WAIT_MS = 60_000;
+const RELAY_FOLLOWER_USAGE_SCAN_INTERVAL_MS = 5 * 60_000;
 const SHARING_HANDSHAKE_TIMEOUT_MS = 60_000;
 const DIRECT_MIGRATION_MESSAGE_LIFETIME_MS = 30 * 60_000;
 const MAX_PROCESSED_TRANSFERS = 512;
@@ -157,6 +158,8 @@ export class AccountSharingService implements vscode.Disposable {
   private readonly accountUsageRefreshResponses = new Map<string, { body: string; expiresAt: number }>();
   private readonly accountUsagePublishedRevisions = new Map<string, { revision: number; publishedAt: number }>();
   private readonly accountUsagePublishInFlight = new Map<string, Promise<void>>();
+  private accountUsageScanInFlight: Promise<AccountTokenUsageSnapshot> | undefined;
+  private relayFollowerUsageScan: { startedAt: number; snapshot: Promise<AccountTokenUsageSnapshot> } | undefined;
   private readonly accountUsageResponseInFlight = new Map<string, Promise<void>>();
   private readonly accountUsageAckInFlight = new Map<string, Promise<void>>();
   private accountUsageStateWriteInFlight: Promise<void> = Promise.resolve();
@@ -1444,12 +1447,7 @@ export class AccountSharingService implements vscode.Disposable {
     );
     let freshUsage: Promise<AccountTokenUsageSnapshot> | undefined;
     const refreshUsage = (): Promise<AccountTokenUsageSnapshot> =>
-      (freshUsage ??= this.usageAnalytics
-        .refreshAccountTokenUsage(Math.max(0, refreshDeadline - this.now()))
-        .then((snapshot) => {
-          this.onChanged();
-          return snapshot;
-        }));
+      (freshUsage ??= this.refreshFollowerAccountUsage(Math.max(0, refreshDeadline - this.now())));
     for (const request of requests) {
       const sync = followerSyncs.find((candidate) => candidate.syncId === request.syncId);
       if (!sync || request.state !== "pending" || request.expiresAt <= now) {
@@ -1740,13 +1738,49 @@ export class AccountSharingService implements vscode.Disposable {
     return true;
   }
 
+  private refreshFollowerAccountUsage(waitForLeaseMs: number): Promise<AccountTokenUsageSnapshot> {
+    return (this.accountUsageScanInFlight ??= this.usageAnalytics.refreshAccountTokenUsage(waitForLeaseMs)
+      .then((snapshot) => {
+        if (!this.disposed) {
+          this.onChanged();
+        }
+        return snapshot;
+      })
+      .finally(() => {
+        this.accountUsageScanInFlight = undefined;
+      }));
+  }
+
+  private getRelayFollowerUsageSnapshot(): Promise<AccountTokenUsageSnapshot> {
+    const now = this.now();
+    if (
+      !this.relayFollowerUsageScan ||
+      now - this.relayFollowerUsageScan.startedAt >= RELAY_FOLLOWER_USAGE_SCAN_INTERVAL_MS
+    ) {
+      const snapshot = this.refreshFollowerAccountUsage(ACCOUNT_USAGE_REFRESH_WAIT_MS).catch((error: unknown) => {
+        if (this.relayFollowerUsageScan?.snapshot === snapshot) {
+          this.relayFollowerUsageScan = undefined;
+        }
+        throw error;
+      });
+      // Keep this revision available to every primary and to subsequent upload retries.
+      this.relayFollowerUsageScan = { startedAt: now, snapshot };
+    }
+    return this.relayFollowerUsageScan.snapshot;
+  }
+
   private scheduleFollowerAccountUsageUpdates(): void {
-    const syncs = this.activeCredentialSyncs().filter((sync) => sync.role === "follower" && sync.state === "active");
+    const syncs = this.activeCredentialSyncs().filter(
+      (sync) => sync.role === "follower" && sync.state === "active" && !this.accountUsagePublishInFlight.has(sync.syncId)
+    );
+    if (this.disposed || syncs.length === 0) {
+      return;
+    }
+    const snapshot = this.options.direct
+      ? readCachedAccountTokenUsage(getPrivateStatePaths(this.context).root)
+      : this.getRelayFollowerUsageSnapshot();
     for (const sync of syncs) {
-      if (this.accountUsagePublishInFlight.has(sync.syncId)) {
-        continue;
-      }
-      const task = this.publishFollowerAccountUsageUpdate({ ...sync, accountIds: [...sync.accountIds] }).catch(
+      const task = this.publishFollowerAccountUsageUpdate(sync.syncId, snapshot).catch(
         (error: unknown) => {
           console.warn(`[codexAccounts] automatic account usage update queued: ${describeError(error)}`);
         }
@@ -1760,15 +1794,21 @@ export class AccountSharingService implements vscode.Disposable {
     }
   }
 
-  private async publishFollowerAccountUsageUpdate(sync: CredentialSyncRecord): Promise<void> {
-    const snapshot = await readCachedAccountTokenUsage(getPrivateStatePaths(this.context).root);
-    if (snapshot?.status !== "ready" || !Number.isFinite(snapshot.calculatedAt)) {
+  private async publishFollowerAccountUsageUpdate(
+    syncId: string,
+    pendingSnapshot: Promise<AccountTokenUsageSnapshot | undefined>
+  ): Promise<void> {
+    const snapshot = await pendingSnapshot;
+    if (
+      this.disposed || !this.enabled || this.options.ownsSharingLease?.() === false ||
+      snapshot?.status !== "ready" || !Number.isFinite(snapshot.calculatedAt)
+    ) {
       return;
     }
-    const current = this.state!.credentialSyncs.find(
-      (candidate) => candidate.syncId === sync.syncId && candidate.role === "follower" && candidate.state === "active"
+    const sync = this.activeCredentialSyncs().find(
+      (candidate) => candidate.syncId === syncId && candidate.role === "follower" && candidate.state === "active"
     );
-    if (!current) {
+    if (!sync) {
       return;
     }
     const revision = Math.max(0, Math.floor(snapshot.calculatedAt!));
@@ -1776,7 +1816,8 @@ export class AccountSharingService implements vscode.Disposable {
     const previous = this.accountUsagePublishedRevisions.get(sync.syncId);
     if (
       previous &&
-      (revision <= previous.revision || now - previous.publishedAt < this.getAccountUsageSyncIntervalMs())
+      (revision <= previous.revision ||
+        (this.options.direct && now - previous.publishedAt < this.getDirectAccountUsageSyncIntervalMs()))
     ) {
       return;
     }
@@ -1909,7 +1950,7 @@ export class AccountSharingService implements vscode.Disposable {
     });
   }
 
-  private getAccountUsageSyncIntervalMs(): number {
+  private getDirectAccountUsageSyncIntervalMs(): number {
     const configured = this.editor.workspace
       .getConfiguration("codexAccounts")
       .get<number>("sharedUsageSyncIntervalMinutes", 10);

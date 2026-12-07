@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -455,26 +455,27 @@ describe("AccountSharingService follower usage refresh", () => {
     const sessionsPath = path.join(directory, "sessions");
     const attributionDirectory = path.join(directory, "attribution");
     const useSessionAttribution = attributionSource === "account-scoped session";
-    const timestamp = new Date(now - 1_000).toISOString();
     await Promise.all([mkdir(sessionsPath), mkdir(attributionDirectory)]);
-    await writeFile(path.join(sessionsPath, "rollout.jsonl"), [
+    const rollout = path.join(sessionsPath, "rollout.jsonl");
+    const usageEvent = (totalTokens: number) => ({
+      type: "event_msg",
+      timestamp: new Date(now - 1_000).toISOString(),
+      payload: {
+        type: "token_count",
+        rate_limits: { primary: { resets_at: resetAt, window_minutes: 300 } },
+        info: { last_token_usage: { input_tokens: totalTokens - 12, output_tokens: 12, total_tokens: totalTokens } }
+      }
+    });
+    await writeFile(rollout, [
       { type: "session_meta", payload: {
         id: "example-thread",
         model_provider: "openai",
-        account_scoped: true,
+        account_scoped: useSessionAttribution,
         creator_user_id: account.userId,
         creator_account_id: account.accountId
       } },
       { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
-      {
-        type: "event_msg",
-        timestamp,
-        payload: {
-          type: "token_count",
-          rate_limits: { primary: { resets_at: resetAt, window_minutes: 300 } },
-          info: { last_token_usage: { input_tokens: 30, output_tokens: 12, total_tokens: 42 } }
-        }
-      }
+      usageEvent(42)
     ].map((value) => JSON.stringify(value)).join("\n") + "\n");
     if (!useSessionAttribution) {
       await writeFile(path.join(attributionDirectory, "activity.jsonl"), JSON.stringify({
@@ -492,7 +493,14 @@ describe("AccountSharingService follower usage refresh", () => {
     const devices: AccountSharingService[] = [];
     try {
       await relay.init();
-      fetchWithTimeoutMock.mockImplementation((input: string | URL, init: RequestInit) => fetch(input, init));
+      let rejectNextUsageUpdate = false;
+      fetchWithTimeoutMock.mockImplementation((input: string | URL, init: RequestInit) => {
+        if (rejectNextUsageUpdate && String(input).endsWith("/v1/sharing/usage-updates")) {
+          rejectNextUsageUpdate = false;
+          return Promise.resolve(Response.json({ error: "Injected upload failure" }, { status: 500 }));
+        }
+        return fetch(input, init);
+      });
       const createDevice = async (name: string) => {
         const storage = path.join(directory, name);
         const usageAnalytics = new LocalUsageAnalyticsService({
@@ -501,10 +509,10 @@ describe("AccountSharingService follower usage refresh", () => {
           usageAttributionDirectory: attributionDirectory,
           now: () => now,
           timeZone: "UTC",
-          combinedScanner: (input) => scanLocalUsageAndAccountTokenUsage({
-            ...input,
-            sessionAccounts: useSessionAttribution ? [account] : undefined
-          })
+          listAccounts: async () => [account],
+          combinedScanner: useSessionAttribution && process.platform !== "win32"
+            ? (input) => scanLocalUsageAndAccountTokenUsage({ ...input, sessionAccounts: [account] })
+            : undefined
         });
         const scan = vi.spyOn(usageAnalytics, "refreshAccountTokenUsage");
         const service = new AccountSharingService({
@@ -533,6 +541,7 @@ describe("AccountSharingService follower usage refresh", () => {
           pollCredentialSyncs: () => Promise<void>;
           publishCredentialSyncRecord: () => Promise<void>;
           accountUsageResponseInFlight: Map<string, Promise<void>>;
+          accountUsagePublishInFlight: Map<string, Promise<void>>;
           accountUsageAckInFlight: Map<string, Promise<void>>;
         };
         runtime.relayToken = mailboxToken;
@@ -567,6 +576,7 @@ describe("AccountSharingService follower usage refresh", () => {
       expect(rows()).toMatchObject([{ refreshStatus: "pending" }, { refreshStatus: "pending" }]);
       await online.runtime.pollCredentialSyncs();
       await Promise.all(online.runtime.accountUsageResponseInFlight.values());
+      await Promise.all(online.runtime.accountUsagePublishInFlight.values());
       expect(online.scan).toHaveBeenCalledOnce();
 
       const publishTime = now - 1_000;
@@ -621,9 +631,36 @@ describe("AccountSharingService follower usage refresh", () => {
         { refreshStatus: "failed", calculatedAt: staticTime, tokenUsage: { totalTokens: 42 } },
         { refreshStatus: "cached", calculatedAt: publishTime }
       ]);
+
+      const pollFollower = async () => {
+        await online.runtime.pollCredentialSyncs();
+        await Promise.all(online.runtime.accountUsagePublishInFlight.values());
+      };
+      now = staticTime + 5 * 60_000 - 1;
+      await pollFollower();
+      expect(online.scan).toHaveBeenCalledTimes(2);
+
+      now += 1;
+      const secondScanAt = now;
+      await appendFile(rollout, JSON.stringify(usageEvent(51)) + "\n");
+      rejectNextUsageUpdate = true;
+      await pollFollower();
+      expect(online.scan).toHaveBeenCalledTimes(3);
+      expect(rejectNextUsageUpdate).toBe(false);
+      expect(await relay.listIncomingUsageUpdates(primary.profile.userId, primary.mailboxToken)).toEqual([]);
+
+      now += 10_000;
+      await pollFollower();
+      expect(online.scan).toHaveBeenCalledTimes(3);
+      await online.service.dispose();
+      await primary.runtime.pollCredentialSyncs();
+      expect(rows()).toMatchObject([
+        { calculatedAt: secondScanAt, tokenUsage: { totalTokens: 93 } },
+        { calculatedAt: publishTime }
+      ]);
       await Promise.all(primary.runtime.accountUsageAckInFlight.values());
     } finally {
-      devices.forEach((device) => device.dispose());
+      await Promise.all(devices.map((device) => device.dispose()));
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -812,10 +849,19 @@ describe("AccountSharingService multi-device credential sync", () => {
       globalState: { get: vi.fn(), update: vi.fn(async () => undefined) },
       secrets: { delete: vi.fn(async () => undefined) }
     };
+    let releaseScan!: () => void;
+    const scanGate = new Promise<void>((resolve) => {
+      releaseScan = resolve;
+    });
+    const refreshAccountTokenUsage = vi.fn(async () => {
+      await scanGate;
+      return { status: "unavailable" as const, isRefreshing: false, calculatedAt: 1_000, windowsByAccount: {} };
+    });
     const service = new AccountSharingService(context as never, repo as never, vi.fn(), {
       now: () => 1_000,
       relayUrl: () => "https://relay.example.invalid",
-      bootstrapToken: () => "bootstrap-token"
+      bootstrapToken: () => "bootstrap-token",
+      usageAnalytics: { refreshAccountTokenUsage }
     });
     await service.initialize();
     const internals = service as unknown as {
@@ -855,21 +901,8 @@ describe("AccountSharingService multi-device credential sync", () => {
       }
       throw new Error(`unexpected request: ${url}`);
     });
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let started = 0;
-    vi.spyOn(
-      service as unknown as { publishFollowerAccountUsageUpdate: (sync: CredentialSyncRecord) => Promise<void> },
-      "publishFollowerAccountUsageUpdate"
-    ).mockImplementation(async () => {
-      started += 1;
-      await gate;
-    });
-
     const pollPromise = internals.pollCredentialSyncs();
-    while (started < 2) {
+    while (refreshAccountTokenUsage.mock.calls.length === 0) {
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     let pollSettled = false;
@@ -877,10 +910,14 @@ describe("AccountSharingService multi-device credential sync", () => {
       pollSettled = true;
     });
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(pollSettled).toBe(true);
-    release();
-    await pollPromise;
-    service.dispose();
+    try {
+      expect(pollSettled).toBe(true);
+      expect(refreshAccountTokenUsage).toHaveBeenCalledOnce();
+    } finally {
+      releaseScan();
+      await pollPromise;
+      await service.dispose();
+    }
   });
 });
 

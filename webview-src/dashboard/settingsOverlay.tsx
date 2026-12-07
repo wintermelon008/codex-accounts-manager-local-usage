@@ -156,21 +156,21 @@ function resolveSharedUsageSyncCopy(lang: DashboardState["lang"]): {
 } {
   if (lang === "zh") {
     return {
-      title: "从设备用量同步间隔",
-      sub: "从设备缓存有新版本时，至少按此间隔自动同步到主设备。",
+      title: "直连用量同步间隔",
+      sub: "直连从端上传新用量缓存的最小间隔。Relay 从端每 5 分钟重算并上传。",
       value: (minutes) => `${minutes} 分钟`
     };
   }
   if (lang === "zh-hant") {
     return {
-      title: "從設備用量同步間隔",
-      sub: "從設備快取有新版本時，至少按此間隔自動同步到主設備。",
+      title: "直連用量同步間隔",
+      sub: "直連從端上傳新用量快取的最小間隔。Relay 從端每 5 分鐘重算並上傳。",
       value: (minutes) => `${minutes} 分鐘`
     };
   }
   return {
-    title: "Follower usage sync interval",
-    sub: "When follower usage changes, wait at least this long before publishing it to the primary.",
+    title: "Direct usage sync interval",
+    sub: "Minimum time between cached usage uploads over direct sharing. Relay followers scan and upload every 5 minutes.",
     value: (minutes) => `${minutes} minutes`
   };
 }
