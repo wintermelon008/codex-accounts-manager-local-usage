@@ -950,10 +950,26 @@ export class AccountSharingService implements vscode.Disposable {
     if (!sync) {
       return false;
     }
-    await this.request(`/v1/sharing/credential-syncs/${encodeURIComponent(sync.syncId)}/stop`, { method: "POST" });
+    if (sync.role === "follower") {
+      // Relay acknowledges the caller immediately when it accepts a stop.
+      // Persist the intent before sending it so local cleanup can be retried.
+      sync.pendingStop = true;
+      await this.persistState();
+    }
+    await this.finishCredentialSyncStop(sync);
+    return true;
+  }
+
+  private async finishCredentialSyncStop(sync: CredentialSyncRecord): Promise<void> {
+    try {
+      await this.request(`/v1/sharing/credential-syncs/${encodeURIComponent(sync.syncId)}/stop`, { method: "POST" });
+    } catch (error) {
+      if (!sync.pendingStop || readStatusCode(error) !== 404) {
+        throw error;
+      }
+    }
     await this.clearCredentialSyncLocally(sync, sync.role === "follower");
     this.onChanged();
-    return true;
   }
 
   async shareAccounts(accountIds: readonly string[], peer: SharingPeer, expiresAt: number): Promise<void> {
@@ -1262,6 +1278,13 @@ export class AccountSharingService implements vscode.Disposable {
     }
     let changed = false;
     let publishError: unknown;
+    for (const sync of this.activeCredentialSyncs().filter((record) => record.pendingStop)) {
+      try {
+        await this.finishCredentialSyncStop(sync);
+      } catch (error) {
+        publishError ??= error;
+      }
+    }
     let incoming: {
       credentialSyncs: CredentialSyncRelayRecord[];
       usageRequests?: AccountUsageReadRequest[];
@@ -1312,7 +1335,7 @@ export class AccountSharingService implements vscode.Disposable {
         await this.acknowledgeCredentialSyncStop(stopped);
         continue;
       }
-      if (local?.role === "primary") {
+      if (local?.role === "primary" || local?.pendingStop) {
         continue;
       }
       let packageValue: CredentialSyncPackage | undefined;
@@ -1330,7 +1353,12 @@ export class AccountSharingService implements vscode.Disposable {
 
       packageValue ??= this.decryptCredentialSyncSnapshot(remote, peer);
       const snapshot = packageValue;
-      const accountIds = await this.serializeImports(() => this.applyCredentialSyncSnapshot(snapshot, remote.syncId, peer));
+      const accountIds = await this.serializeImports(() => local?.pendingStop
+        ? Promise.resolve(undefined)
+        : this.applyCredentialSyncSnapshot(snapshot, remote.syncId, peer));
+      if (!accountIds) {
+        continue;
+      }
       if (local) {
         local.version = remote.version;
         local.acknowledgedVersion = local.acknowledgedVersion ?? 0;
@@ -2301,21 +2329,15 @@ export class AccountSharingService implements vscode.Disposable {
 
   private async clearCredentialSyncLocally(sync: CredentialSyncRecord, removeFollowerAccounts = false): Promise<void> {
     const accountIds = [...sync.accountIds];
-    // Remove the relationship from memory before touching the repository.
-    // Repository notifications can schedule a poll while follower accounts
-    // are being deleted; that poll must not re-enter this stopped sync.
-    this.state!.credentialSyncs = this.state!.credentialSyncs.filter((candidate) => candidate.syncId !== sync.syncId);
     if (removeFollowerAccounts && sync.role === "follower") {
-      for (const accountId of accountIds) {
-        const account = await this.repo.getAccount(accountId).catch(() => undefined);
-        if (account?.credentialSync?.syncId !== sync.syncId || account.credentialSync.role !== "follower" ||
-            account.credentialSync.transport !== sync.transport) {
-          continue;
+      // Keep the relationship available for a retry until all local credentials are cleared.
+      await this.serializeImports(async () => {
+        for (const accountId of accountIds) {
+          await this.repo.removeCredentialSyncFollowerAccount(accountId, sync.syncId, sync.transport);
         }
-        await this.repo.setAccountCredentialSyncInfo(accountId, undefined);
-        await this.repo.removeAccount(accountId);
-      }
+      });
     }
+    this.state!.credentialSyncs = this.state!.credentialSyncs.filter((candidate) => candidate.syncId !== sync.syncId);
     for (const accountId of sync.accountIds) {
       const account = await this.repo.getAccount(accountId).catch(() => undefined);
       if (!removeFollowerAccounts && account?.credentialSync?.syncId === sync.syncId &&
@@ -3626,6 +3648,7 @@ function isCredentialSyncRecord(value: unknown): value is CredentialSyncRecord {
     Number.isSafeInteger(sync.version) &&
     (sync.acknowledgedVersion === undefined || Number.isSafeInteger(sync.acknowledgedVersion)) &&
     typeof sync.createdAt === "number" &&
+    (sync.pendingStop === undefined || (sync.pendingStop === true && sync.role === "follower")) &&
     (sync.pendingUpdate === undefined || isCredentialSyncPendingUpdate(sync.pendingUpdate))
   );
 }

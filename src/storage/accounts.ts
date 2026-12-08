@@ -73,6 +73,7 @@ import { createKeyedMutex } from "../utils/concurrency";
 import {
   CodexAccountRecord,
   CodexAccountCredentialSyncInfo,
+  CodexAuthFile,
   CodexAccountGroup,
   CodexAccountsIndex,
   CodexAccountsRestoreResult,
@@ -175,6 +176,7 @@ export type AccountsRepositoryContext = {
 export type AccountsRepositoryAuthFile = {
   readAuthFile: () => ReturnType<typeof import("../codex/authFile").readAuthFile>;
   writeAuthFile: (tokens: CodexTokens) => ReturnType<typeof import("../codex/authFile").writeAuthFile>;
+  clearAuthFileIf: typeof import("../codex/authFile").clearAuthFileIf;
 };
 
 export class AccountsRepository {
@@ -199,6 +201,7 @@ export class AccountsRepository {
   private readonly accountDirectoryChangeListeners = new Set<AccountChangeListener>();
   private readonly readAuthFile: AccountsRepositoryAuthFile["readAuthFile"];
   private readonly writeAuthFile: AccountsRepositoryAuthFile["writeAuthFile"];
+  private readonly clearAuthFileIf: AccountsRepositoryAuthFile["clearAuthFileIf"];
 
   /** 防止重复释放 */
   private disposed = false;
@@ -253,6 +256,10 @@ export class AccountsRepository {
     this.writeAuthFile = context.authFile?.writeAuthFile ?? (async (tokens) => {
       const codex = await import("../codex");
       return codex.writeAuthFile(tokens);
+    });
+    this.clearAuthFileIf = context.authFile?.clearAuthFileIf ?? (async (matches) => {
+      const codex = await import("../codex");
+      await codex.clearAuthFileIf(matches);
     });
   }
 
@@ -682,19 +689,18 @@ export class AccountsRepository {
     tokens: CodexTokens,
     options: { notifyTokenChange?: boolean; expectedTokens?: CodexTokens } = {}
   ): Promise<CodexAccountRecord> {
-    const index = await this.readIndex();
-    const account = index.accounts.find((item) => item.id === accountId);
-
-    if (!account) {
-      throw createError.accountNotFound(accountId);
-    }
-    if (isSub2ApiAccount(account)) {
-      throw new AccountError("Virtual provider accounts do not have Manager OAuth tokens", {
-        code: ErrorCode.ACCOUNT_INVALID_DATA
-      });
-    }
-
     return this.withAccountTokenWriteLease(accountId, async () => {
+      this.invalidateIndexCache();
+      const index = await this.readIndex();
+      const account = index.accounts.find((item) => item.id === accountId);
+      if (!account) {
+        throw createError.accountNotFound(accountId);
+      }
+      if (isSub2ApiAccount(account)) {
+        throw new AccountError("Virtual provider accounts do not have Manager OAuth tokens", {
+          code: ErrorCode.ACCOUNT_INVALID_DATA
+        });
+      }
       const currentTokens = await this.secretStore.getTokens(accountId);
       if (
         options.expectedTokens &&
@@ -1412,11 +1418,48 @@ export class AccountsRepository {
         code: ErrorCode.ACCOUNT_INVALID_DATA
       });
     }
+    await this.removeStoredAccount(index, accountId);
+  }
+
+  async removeCredentialSyncFollowerAccount(
+    accountId: string,
+    syncId: string,
+    transport: CodexAccountCredentialSyncInfo["transport"]
+  ): Promise<void> {
+    await this.accountMutex.runExclusive("switch", async () => {
+      const lease = await this.tryAcquireSchedulerLease("runtime-switch", ACCOUNT_SWITCH_LEASE_MS, ACCOUNT_SWITCH_LEASE_WAIT_MS);
+      if (!lease) {
+        throw new StorageError("Another account switch is in progress; try again shortly.", {
+          code: ErrorCode.STORAGE_WRITE_FAILED
+        });
+      }
+
+      try {
+        await this.withAccountTokenWriteLease(accountId, async () => {
+          this.invalidateIndexCache();
+          const index = await this.readIndex();
+          const account = index.accounts.find((entry) => entry.id === accountId);
+          const sync = account?.credentialSync;
+          if (!account || sync?.syncId !== syncId || sync.role !== "follower" || sync.transport !== transport) {
+            return;
+          }
+          await this.clearAuthFileIf((auth) => matchesFollowerAuth(auth, account));
+          await this.removeStoredAccount(index, accountId);
+          await this.flushPendingSave();
+        });
+      } finally {
+        await lease.release();
+      }
+    });
+  }
+
+  private async removeStoredAccount(index: CodexAccountsIndex, accountId: string): Promise<void> {
+    const removed = index.accounts.find((item) => item.id === accountId);
     if (!removeAccountFromIndex(index, accountId)) {
       return;
     }
 
-    if (!removed || !isSub2ApiAccount(removed)) {
+    if (removed && !isSub2ApiAccount(removed)) {
       await this.secretStore.deleteTokens(accountId);
       this.invalidateTokenCache(accountId);
       clearQuotaCacheForAccount(accountId);
@@ -1704,98 +1747,101 @@ export class AccountsRepository {
     updatedPlanType?: string,
     updatedSubscriptionActiveUntil?: string
   ): Promise<CodexAccountRecord> {
-    const index = await this.readIndex();
-    const account = index.accounts.find((item) => item.id === accountId);
+    return this.withAccountTokenWriteLease(accountId, async () => {
+      this.invalidateIndexCache();
+      const index = await this.readIndex();
+      const account = index.accounts.find((item) => item.id === accountId);
 
-    if (!account) {
-      throw createError.accountNotFound(accountId);
-    }
-    if (isSub2ApiAccount(account)) {
-      throw new AccountError("Virtual provider accounts do not expose quota", {
-        code: ErrorCode.ACCOUNT_INVALID_DATA
-      });
-    }
-
-    const previousQuotaIssueKind = getQuotaIssueKind(account.quotaError);
-    const previousQuota = account.quotaSummary ? { ...account.quotaSummary } : undefined;
-    const now = Date.now();
-    const effectivePlanType = applyQuotaUpdate({
-      account,
-      quotaSummary,
-      quotaError,
-      updatedPlanType,
-      updatedSubscriptionActiveUntil,
-      now
-    });
-    account.concurrencyWindows = prunePersistedAccountConcurrencyWindows(account);
-    const storedTokens = updatedTokens ?? (await this.secretStore.getTokens(accountId));
-    const previousStoredAccountId = storedTokens?.accountId;
-    if (storedTokens) {
-      syncLoginAtFromTokens(account, storedTokens);
-    }
-
-    if (storedTokens && shouldAttemptRemoteProfileRepair(account, effectivePlanType)) {
-      // 后台异步拉取远程档案，不阻塞配额刷新
-      void fetchRemoteAccountProfile(storedTokens)
-        .then(async (remoteProfile) => {
-          if (!remoteProfile) {
-            return;
-          }
-          const freshIndex = await this.readIndex();
-          const freshAccount = freshIndex.accounts.find((item) => item.id === account.id);
-          if (freshAccount) {
-            applyRemoteProfileFromTokens({
-              account: freshAccount,
-              tokens: storedTokens,
-              remoteProfile,
-              planType: freshAccount.planType ?? effectivePlanType,
-              preservePlanType: true
-            });
-            this.writeIndex(freshIndex);
-          }
-        })
-        .catch(() => undefined);
-    }
-
-    const nextStoredTokens =
-      updatedTokens ?? (account.accountId !== previousStoredAccountId ? storedTokens : undefined);
-    if (storedTokens && nextStoredTokens) {
-      const effectiveNextTokens = {
-        ...nextStoredTokens,
-        accountId: account.accountId ?? storedTokens.accountId
-      };
-      await this.secretStore.setTokens(accountId, effectiveNextTokens);
-      this.invalidateTokenCache(accountId);
-      await mirrorAideckCodexAccount(account, effectiveNextTokens);
-      this.notifyTokensChanged([accountId]);
-      if (account.isActive) {
-        await this.writeAuthFile(effectiveNextTokens);
-        await mirrorAideckCurrentAccount(accountId);
+      if (!account) {
+        throw createError.accountNotFound(accountId);
       }
-    }
-    if (storedTokens && !nextStoredTokens) {
-      await mirrorAideckCodexAccount(account, {
-        ...storedTokens,
-        accountId: account.accountId ?? storedTokens.accountId
-      });
-    }
+      if (isSub2ApiAccount(account)) {
+        throw new AccountError("Virtual provider accounts do not expose quota", {
+          code: ErrorCode.ACCOUNT_INVALID_DATA
+        });
+      }
 
-    this.writeIndex(index);
-    if (quotaSummary !== undefined || quotaError !== undefined) {
-      this.notifyQuotaChanged({
-        accountId,
-        previousQuota,
-        nextQuota: account.quotaSummary ? { ...account.quotaSummary } : undefined,
-        refreshed: quotaSummary !== undefined,
-        failed: quotaError !== undefined
+      const previousQuotaIssueKind = getQuotaIssueKind(account.quotaError);
+      const previousQuota = account.quotaSummary ? { ...account.quotaSummary } : undefined;
+      const now = Date.now();
+      const effectivePlanType = applyQuotaUpdate({
+        account,
+        quotaSummary,
+        quotaError,
+        updatedPlanType,
+        updatedSubscriptionActiveUntil,
+        now
       });
-    }
-    if (previousQuotaIssueKind !== getQuotaIssueKind(account.quotaError) || (storedTokens && nextStoredTokens)) {
-      this.notifyAccountsChanged([accountId]);
-      this.notifyAccountDirectoryChanged([accountId]);
-    }
+      account.concurrencyWindows = prunePersistedAccountConcurrencyWindows(account);
+      const storedTokens = updatedTokens ?? (await this.secretStore.getTokens(accountId));
+      const previousStoredAccountId = storedTokens?.accountId;
+      if (storedTokens) {
+        syncLoginAtFromTokens(account, storedTokens);
+      }
 
-    return account;
+      if (storedTokens && shouldAttemptRemoteProfileRepair(account, effectivePlanType)) {
+        // 后台异步拉取远程档案，不阻塞配额刷新
+        void fetchRemoteAccountProfile(storedTokens)
+          .then(async (remoteProfile) => {
+            if (!remoteProfile) {
+              return;
+            }
+            const freshIndex = await this.readIndex();
+            const freshAccount = freshIndex.accounts.find((item) => item.id === account.id);
+            if (freshAccount) {
+              applyRemoteProfileFromTokens({
+                account: freshAccount,
+                tokens: storedTokens,
+                remoteProfile,
+                planType: freshAccount.planType ?? effectivePlanType,
+                preservePlanType: true
+              });
+              this.writeIndex(freshIndex);
+            }
+          })
+          .catch(() => undefined);
+      }
+
+      const nextStoredTokens =
+        updatedTokens ?? (account.accountId !== previousStoredAccountId ? storedTokens : undefined);
+      if (storedTokens && nextStoredTokens) {
+        const effectiveNextTokens = {
+          ...nextStoredTokens,
+          accountId: account.accountId ?? storedTokens.accountId
+        };
+        await this.secretStore.setTokens(accountId, effectiveNextTokens);
+        this.invalidateTokenCache(accountId);
+        await mirrorAideckCodexAccount(account, effectiveNextTokens);
+        this.notifyTokensChanged([accountId]);
+        if (account.isActive) {
+          await this.writeAuthFile(effectiveNextTokens);
+          await mirrorAideckCurrentAccount(accountId);
+        }
+      }
+      if (storedTokens && !nextStoredTokens) {
+        await mirrorAideckCodexAccount(account, {
+          ...storedTokens,
+          accountId: account.accountId ?? storedTokens.accountId
+        });
+      }
+
+      this.writeIndex(index);
+      if (quotaSummary !== undefined || quotaError !== undefined) {
+        this.notifyQuotaChanged({
+          accountId,
+          previousQuota,
+          nextQuota: account.quotaSummary ? { ...account.quotaSummary } : undefined,
+          refreshed: quotaSummary !== undefined,
+          failed: quotaError !== undefined
+        });
+      }
+      if (previousQuotaIssueKind !== getQuotaIssueKind(account.quotaError) || (storedTokens && nextStoredTokens)) {
+        this.notifyAccountsChanged([accountId]);
+        this.notifyAccountDirectoryChanged([accountId]);
+      }
+
+      return account;
+    });
   }
 
   async updateConcurrencyWindows(
@@ -2226,6 +2272,24 @@ export class AccountsRepository {
       source,
       originalError
     });
+  }
+}
+
+function matchesFollowerAuth(auth: CodexAuthFile, account: CodexAccountRecord): boolean {
+  const tokens = auth?.tokens;
+  if (!tokens?.id_token || !tokens.access_token || tokens.refresh_token?.trim() || auth.OPENAI_API_KEY) {
+    return false;
+  }
+  if (tokens.account_id && account.accountId && tokens.account_id !== account.accountId) {
+    return false;
+  }
+  try {
+    const claims = extractClaims(tokens.id_token, tokens.access_token);
+    return Boolean(claims.email && account.id === buildAccountStorageId(
+      claims.email, claims.accountId, claims.organizationId
+    ));
+  } catch {
+    return false;
   }
 }
 

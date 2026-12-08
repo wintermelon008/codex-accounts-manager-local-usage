@@ -783,11 +783,7 @@ describe("AccountSharingService multi-device credential sync", () => {
       listAccounts: vi.fn(async () => (removed ? [] : [account])),
       onDidChangeAccounts: vi.fn(() => ({ dispose: vi.fn() })),
       getAccount: vi.fn(async (accountId: string) => (accountId === account.id && !removed ? account : undefined)),
-      setAccountCredentialSyncInfo: vi.fn(async (_accountId: string, value: CodexAccountRecord["credentialSync"]) => {
-        account.credentialSync = value;
-        return account;
-      }),
-      removeAccount: vi.fn(async () => {
+      removeCredentialSyncFollowerAccount: vi.fn(async () => {
         removed = true;
       })
     };
@@ -830,8 +826,7 @@ describe("AccountSharingService multi-device credential sync", () => {
 
     await expect(service.stopCredentialSyncForAccount(account.id, "sync-follower-return")).resolves.toBe(true);
 
-    expect(repo.setAccountCredentialSyncInfo).toHaveBeenCalledWith(account.id, undefined);
-    expect(repo.removeAccount).toHaveBeenCalledWith(account.id);
+    expect(repo.removeCredentialSyncFollowerAccount).toHaveBeenCalledWith(account.id, "sync-follower-return", undefined);
     expect(removed).toBe(true);
     expect(service.getCredentialSyncs()).toEqual([]);
     service.dispose();
@@ -1053,7 +1048,7 @@ describe("AccountSharingService return confirmation", () => {
     expect(removed).toBe(true);
     expect(service.getLeases()[0]?.state).toBe("returned");
     expect(service.getLeases()[0]?.accountIds).toEqual([]);
-    service.dispose();
+    await service.dispose();
     vi.useRealTimers();
     fetchWithTimeoutMock.mockReset();
   });

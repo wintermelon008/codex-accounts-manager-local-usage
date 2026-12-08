@@ -12,10 +12,13 @@ import { execFile } from "child_process";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
+import { promisify } from "node:util";
 import { CodexAuthFile, CodexTokens } from "../core/types";
 
 /** macOS 下 Codex 读取凭证的 Keychain service */
 const CODEX_KEYCHAIN_SERVICE = "Codex Auth";
+const KEYCHAIN_ITEM_NOT_FOUND = 44;
+const runSecurity = promisify(execFile);
 
 /**
  * 获取 Codex 主目录
@@ -77,6 +80,42 @@ export async function writeAuthFile(tokens: CodexTokens): Promise<void> {
 
   await writeAuthJsonAtomic(getAuthJsonPath(), content);
   await syncCodexKeychain(content);
+}
+
+/** Remove each persisted Codex login only if it belongs to the revoked account. */
+export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean): Promise<void> {
+  const filePath = getAuthJsonPath();
+  const raw = await fs.readFile(filePath, "utf8").catch((error: unknown) => {
+    if (!isFileNotFound(error)) {
+      throw error;
+    }
+  });
+  if (raw !== undefined && matches(parseStoredAuth(raw))) {
+    await fs.rm(filePath, { force: true });
+  }
+
+  if (process.platform === "darwin") {
+    const account = await buildCodexKeychainAccount();
+    const item = ["-s", CODEX_KEYCHAIN_SERVICE, "-a", account];
+    try {
+      const { stdout } = await runSecurity("security", ["find-generic-password", ...item, "-w"], { timeout: 5_000 });
+      if (matches(parseStoredAuth(stdout))) {
+        await runSecurity("security", ["delete-generic-password", ...item], { timeout: 5_000 });
+      }
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === KEYCHAIN_ITEM_NOT_FOUND)) {
+        throw new Error("Unable to clear Codex credentials from Keychain");
+      }
+    }
+  }
+}
+
+function parseStoredAuth(raw: string): CodexAuthFile {
+  try {
+    return JSON.parse(raw) as CodexAuthFile;
+  } catch {
+    throw new Error("Unable to identify the stored Codex login");
+  }
 }
 
 async function buildAuthFileForWrite(tokens: CodexTokens): Promise<CodexAuthFile> {

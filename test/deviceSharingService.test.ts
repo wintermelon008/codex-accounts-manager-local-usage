@@ -8,7 +8,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as vscode from "vscode";
 import { AccountsRepository, getPrivateStatePaths } from "../src/storage";
 import { NetworkError } from "../src/core/errors";
-import type { SharedCodexAccountJson, CodexTokens } from "../src/core/types";
+import type { CodexAuthFile, SharedCodexAccountJson, CodexTokens } from "../src/core/types";
+import { buildCodexImportFile } from "../src/codex/authFile";
 import { DeviceSharingService } from "../src/sharing/deviceSharingService";
 import * as peerSharing from "../src/sharing/peerSharing";
 import type { SharingServiceOptions } from "../src/sharing/accountSharingService";
@@ -49,11 +50,23 @@ afterEach(async () => {
 async function createDevice(options: SharingServiceOptions = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), "manager-device-sharing-"));
   directories.push(directory);
+  let auth: CodexAuthFile | undefined;
+  const authFile = {
+    readAuthFile: vi.fn(async () => auth),
+    writeAuthFile: vi.fn(async (tokens: CodexTokens) => {
+      auth = buildCodexImportFile(tokens);
+    }),
+    clearAuthFileIf: vi.fn(async (matches: (value: CodexAuthFile) => boolean) => {
+      if (auth && matches(auth)) {
+        auth = undefined;
+      }
+    })
+  };
   const context = {
     globalStorageUri: { fsPath: directory },
     globalState: { get: vi.fn(), update: vi.fn(async () => undefined) },
     secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
-    authFile: { readAuthFile: vi.fn(async () => undefined), writeAuthFile: vi.fn(async () => undefined) }
+    authFile
   } as unknown as vscode.ExtensionContext;
   const repo = new AccountsRepository(context);
   await repo.init();
@@ -65,7 +78,7 @@ async function createDevice(options: SharingServiceOptions = {}) {
   devices.push({ service, repo });
   await service.initialize();
   return {
-    service, repo, context, id: service.getDashboardView().userId,
+    service, repo, context, authFile, id: service.getDashboardView().userId,
     async recordUsage(accountId: string, totalTokens: number) {
       usage = {
         ...usage, calculatedAt: Date.now(),
@@ -375,6 +388,47 @@ it("uses the current local friend note on every account in a direct usage sync",
   expect(secondSource()?.lifetimeTokenUsage?.totalTokens).toBe(21);
 });
 
+it.each(["primary", "follower"] as const)("clears the follower Codex login when the %s stops Relay sync", async (role) => {
+  const relay = await openRelay();
+  const options = { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken };
+  try {
+    const [primary, follower] = await Promise.all([createDevice(options), createDevice(options)]);
+    await Promise.all([primary.service.poll(), follower.service.poll()]);
+    await primary.service.addPeerById(follower.id);
+    await follower.service.poll();
+    await follower.service.acceptRequest(follower.service.getDashboardView().pendingRequests[0]!.id, true);
+    await primary.service.poll();
+
+    const accountId = await addAccount(primary, "revoked");
+    await primary.repo.switchAccount(accountId);
+    await primary.service.startCredentialSyncWithPeer([accountId], follower.id);
+    await follower.service.poll();
+    await follower.repo.switchAccount(accountId);
+    expect(await follower.authFile.readAuthFile()).toMatchObject({ tokens: { refresh_token: "" } });
+
+    const syncId = primary.service.getDashboardView().credentialSyncs![0]!.syncId;
+    follower.authFile.clearAuthFileIf.mockRejectedValueOnce(new Error("Injected credential cleanup failure"));
+    if (role === "primary") {
+      await primary.service.stopCredentialSyncForAccount(accountId, syncId);
+      await follower.service.poll();
+    } else {
+      await expect(follower.service.stopCredentialSyncForAccount(accountId, syncId))
+        .rejects.toThrow("Injected credential cleanup failure");
+      await primary.service.poll();
+    }
+
+    expect(await follower.repo.getAccount(accountId)).toMatchObject({ credentialSync: { syncId } });
+    expect(await follower.authFile.readAuthFile()).toBeDefined();
+    await follower.service.poll();
+    expect(await follower.repo.getAccount(accountId)).toBeUndefined();
+    expect(await follower.authFile.readAuthFile()).toBeUndefined();
+    expect(await primary.authFile.readAuthFile()).toBeDefined();
+    expect(await primary.repo.getAccount(accountId)).toBeDefined();
+  } finally {
+    await new Promise<void>((resolve) => { relay.server.close(() => resolve()); relay.server.closeAllConnections(); });
+  }
+}, 15_000);
+
 it("moves a confirmed existing relationship to direct sharing using the same identity and version", async () => {
   const relay = await openRelay();
   let relayUrl = relay.url;
@@ -423,9 +477,14 @@ it("moves a confirmed existing relationship to direct sharing using the same ide
     await a.service.poll();
     await b.service.poll();
     expect((await b.repo.getTokens(accountId))?.accessToken).toBe(credentials("migrated-primary", 2).accessToken);
+    const personalAccount = await addAccount(b, "personal");
+    await b.repo.switchAccount(personalAccount);
+    const personalAuth = await b.authFile.readAuthFile();
+    expect(personalAuth).toBeDefined();
     await a.service.stopCredentialSyncForAccount(accountId, sync.syncId);
     await b.service.poll();
     expect(await b.repo.getAccount(accountId)).toBeUndefined();
+    expect(await b.authFile.readAuthFile()).toEqual(personalAuth);
   } finally {
     await new Promise<void>((resolve) => { relay.server.close(() => resolve()); relay.server.closeAllConnections(); });
   }

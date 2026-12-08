@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AccountsRepositoryContext } from "../storage/accounts";
 import type { SecretStorageLike } from "../storage/secrets";
-import { readAuthFile, writeAuthFile } from "../codex/authFile";
+import { clearAuthFileIf, readAuthFile, writeAuthFile } from "../codex/authFile";
 
 type KeyValueDocument = {
   version: 1;
@@ -79,7 +79,7 @@ export function createNodeAccountsContext(privateRoot: string): AccountsReposito
   return {
     globalStorageUri: { fsPath: privateRoot },
     secrets: nodeSecretStorage,
-    authFile: { readAuthFile, writeAuthFile }
+    authFile: { readAuthFile, writeAuthFile, clearAuthFileIf }
   };
 }
 

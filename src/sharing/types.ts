@@ -73,6 +73,7 @@ export type CredentialSyncRecord = {
   acknowledgedVersion?: number;
   credentialFingerprint?: string;
   pendingUpdate?: CredentialSyncPendingUpdate;
+  pendingStop?: true;
   createdAt: number;
 };
 
