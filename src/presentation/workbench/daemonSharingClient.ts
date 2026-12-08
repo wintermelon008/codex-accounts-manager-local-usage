@@ -14,6 +14,8 @@ import {
 import { SHARING_ENABLED_KEY, SHARING_PREFERENCE_KEYS } from "../../sharing/sharingHost";
 import { readPeerFile } from "../../sharing/peerFiles";
 
+const DAEMON_HEALTH_CHECK_INTERVAL_MS = 10_000;
+
 export function readSharingPreferences(): Record<string, unknown> {
   const configuration = vscode.workspace.getConfiguration("codexAccounts");
   return Object.fromEntries(SHARING_PREFERENCE_KEYS.map((key) => [key, configuration.get(key)]));
@@ -22,6 +24,7 @@ export function readSharingPreferences(): Record<string, unknown> {
 export class DaemonSharingClient implements vscode.Disposable {
   private snapshot: DaemonSharingView = { enabled: true, ready: false };
   private watcher?: FSWatcher;
+  private healthTimer?: NodeJS.Timeout;
   private configSubscription?: vscode.Disposable;
   private readonly filename: string;
   private disposed = false;
@@ -63,12 +66,21 @@ export class DaemonSharingClient implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
+    clearInterval(this.healthTimer);
+    this.healthTimer = undefined;
     this.watcher?.close();
     this.configSubscription?.dispose();
   }
 
   start(): void {
-    // The daemon owns the timers. This client only watches its view.
+    if (this.disposed || this.healthTimer) {
+      return;
+    }
+    this.healthTimer = setInterval(() => {
+      void this.refreshDaemonView();
+    }, DAEMON_HEALTH_CHECK_INTERVAL_MS);
+    this.healthTimer.unref?.();
+    void this.refreshDaemonView();
   }
 
   isEnabled(): boolean {
@@ -91,6 +103,9 @@ export class DaemonSharingClient implements vscode.Disposable {
   async setEnabled(enabled: boolean): Promise<void> {
     await this.call("setEnabled", enabled);
     await this.context.globalState.update(SHARING_ENABLED_KEY, enabled);
+    if (enabled) {
+      this.start();
+    }
   }
 
   async poll(): Promise<void> {
@@ -265,5 +280,30 @@ export class DaemonSharingClient implements vscode.Disposable {
       this.snapshot = view;
       this.onChanged();
     }
+  }
+
+  private async refreshDaemonView(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const status = await this.control.readDaemonStatus();
+    if (!status?.ready || !status.sharing) {
+      this.setView({
+        enabled: this.snapshot.enabled,
+        ready: false,
+        error: status ? "Manager sharing service is unavailable" : "Manager daemon is unavailable"
+      });
+      return;
+    }
+    const view = await this.control
+      .daemonRequest<DaemonSharingView>("sharing", undefined, 1_000)
+      .catch(() => undefined);
+    this.setView(
+      view ?? {
+        enabled: this.snapshot.enabled,
+        ready: false,
+        error: "Manager sharing service is unavailable"
+      }
+    );
   }
 }

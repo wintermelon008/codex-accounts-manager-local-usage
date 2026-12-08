@@ -361,6 +361,11 @@ describe("AccountSharingService manual remote usage reads", () => {
     const poll = vi.spyOn(service, "poll").mockResolvedValue(undefined);
     const calls: Array<{ url: string; body?: string }> = [];
     let rejectSubmission = true;
+    let blockSubmission = false;
+    let resolveSubmissionStarted: (() => void) | undefined;
+    let resolveSubmission: (() => void) | undefined;
+    const submissionStarted = new Promise<void>((resolve) => { resolveSubmissionStarted = resolve; });
+    const submissionReleased = new Promise<void>((resolve) => { resolveSubmission = resolve; });
     fetchWithTimeoutMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       calls.push({ url, body: typeof init?.body === "string" ? init.body : undefined });
@@ -368,6 +373,11 @@ describe("AccountSharingService manual remote usage reads", () => {
         return new Response(JSON.stringify({ mailboxToken: "mailbox-token" }), { status: 200 });
       }
       if (url.endsWith("/v1/sharing/usage-requests")) {
+        if (blockSubmission) {
+          blockSubmission = false;
+          resolveSubmissionStarted?.();
+          await submissionReleased;
+        }
         if (rejectSubmission) {
           rejectSubmission = false;
           throw new Error("fixture connection refused");
@@ -409,15 +419,24 @@ describe("AccountSharingService manual remote usage reads", () => {
     expect(poll).not.toHaveBeenCalled();
 
     await service.refreshRemoteAccountUsage("account-1");
+    blockSubmission = true;
+    const concurrentFirst = service.refreshRemoteAccountUsage("account-1");
+    await submissionStarted;
+    const concurrentSecond = service.refreshRemoteAccountUsage("account-1");
+    await Promise.resolve();
+    expect(calls.filter((call) => call.url.endsWith("/v1/sharing/usage-requests"))).toHaveLength(3);
+    resolveSubmission?.();
+    await Promise.all([concurrentFirst, concurrentSecond]);
     await expect(service.refreshRemoteAccountUsage("another-account", sync.syncId)).rejects.toThrow("从设备用量");
 
-    expect(poll).toHaveBeenCalledOnce();
+    expect(poll).toHaveBeenCalledTimes(3);
     expect(calls.map((call) => call.url)).toEqual([
       "https://relay.example.invalid/v1/sharing/register",
       "https://relay.example.invalid/v1/sharing/usage-requests",
+      "https://relay.example.invalid/v1/sharing/usage-requests",
       "https://relay.example.invalid/v1/sharing/usage-requests"
     ]);
-    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({ syncIds: [sync.syncId], refresh: true });
+    expect(JSON.parse(calls[3]?.body ?? "{}")).toEqual({ syncIds: [sync.syncId], refresh: true });
 
     const after = JSON.parse(await readFile(sharingStatePath, "utf8")) as { state: unknown };
     expect(after.state).toEqual(before.state);
@@ -626,6 +645,7 @@ describe("AccountSharingService follower usage refresh", () => {
       await primary.service.refreshRemoteAccountUsage(accountId, "usage-sync-online");
       await online.runtime.pollCredentialSyncs();
       await Promise.all(online.runtime.accountUsageResponseInFlight.values());
+      await Promise.all(online.runtime.accountUsagePublishInFlight.values());
       await primary.runtime.pollCredentialSyncs();
       expect(rows()).toMatchObject([
         { refreshStatus: "failed", calculatedAt: staticTime, tokenUsage: { totalTokens: 42 } },
@@ -652,13 +672,35 @@ describe("AccountSharingService follower usage refresh", () => {
       now += 10_000;
       await pollFollower();
       expect(online.scan).toHaveBeenCalledTimes(3);
-      await online.service.dispose();
       await primary.runtime.pollCredentialSyncs();
       expect(rows()).toMatchObject([
         { calculatedAt: secondScanAt, tokenUsage: { totalTokens: 93 } },
         { calculatedAt: publishTime }
       ]);
       await Promise.all(primary.runtime.accountUsageAckInFlight.values());
+
+      const emptyCalculatedAt = staticTime + 11 * 60_000 + 1_000;
+      now = emptyCalculatedAt;
+      online.scan.mockResolvedValueOnce({
+        status: "unavailable",
+        isRefreshing: false,
+        calculatedAt: emptyCalculatedAt,
+        nextRefreshAt: emptyCalculatedAt + 900_000,
+        windowsByAccount: {},
+        lifetimeWindowsByAccount: {},
+        lifetimeByAccount: {}
+      });
+      await pollFollower();
+      await online.service.dispose();
+      await primary.runtime.pollCredentialSyncs();
+      expect(rows()).toMatchObject([
+        {
+          syncId: "usage-sync-online",
+          calculatedAt: emptyCalculatedAt,
+          tokenUsage: { status: "waiting", totalTokens: 0 }
+        },
+        { syncId: "usage-sync-offline" }
+      ]);
     } finally {
       await Promise.all(devices.map((device) => device.dispose()));
       server.closeAllConnections();

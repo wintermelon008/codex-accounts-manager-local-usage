@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ManagerControlClient } from "../src/integrations/managerControlClient";
+import * as network from "../src/utils/network";
 
 const servers: Server[] = [];
 
@@ -67,6 +68,7 @@ describe("ManagerControlClient", () => {
       requestTimeoutMs: 1_000,
       jobTimeoutMs: 1_000
     });
+    const requestSpy = vi.spyOn(network, "fetchWithTimeout");
     const dispatch = await client.refreshQuotas(["account-a", "account-b"]);
 
     expect(JSON.parse(requestBody)).toEqual({ accountIds: ["account-a", "account-b"] });
@@ -75,6 +77,9 @@ describe("ManagerControlClient", () => {
       timedOut: false,
       job: { id: "refresh-job", state: "completed", result: { succeeded: 2 } }
     });
+    expect(requestSpy.mock.calls).toHaveLength(2);
+    expect(requestSpy.mock.calls.every((call) => call[4]?.proxy === "direct")).toBe(true);
+    requestSpy.mockRestore();
   });
 
   it("returns undefined before submitting when no usable control port exists", async () => {

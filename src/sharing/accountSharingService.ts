@@ -155,6 +155,7 @@ export class AccountSharingService implements vscode.Disposable {
   private readonly usageAnalytics: Pick<LocalUsageAnalyticsService, "refreshAccountTokenUsage">;
   private readonly accountUsageRefreshResults = new Map<string, AccountUsageRefreshResult>();
   private readonly accountUsageSubmissions = new Map<string, { expiresAt: number }>();
+  private readonly accountUsageSubmissionInFlight = new Map<string, Promise<void>>();
   private readonly accountUsageRefreshResponses = new Map<string, { body: string; expiresAt: number }>();
   private readonly accountUsagePublishedRevisions = new Map<string, { revision: number; publishedAt: number }>();
   private readonly accountUsagePublishInFlight = new Map<string, Promise<void>>();
@@ -474,6 +475,27 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async sendUsageRefreshRequests(syncIds: readonly string[]): Promise<void> {
+    const uniqueSyncIds = [...new Set(syncIds)];
+    const newSyncIds = uniqueSyncIds.filter((syncId) => !this.accountUsageSubmissionInFlight.has(syncId));
+    if (newSyncIds.length > 0) {
+      const submission = this.sendUsageRefreshRequestsOnce(newSyncIds);
+      const tracked = submission.finally(() => {
+        for (const syncId of newSyncIds) {
+          if (this.accountUsageSubmissionInFlight.get(syncId) === tracked) {
+            this.accountUsageSubmissionInFlight.delete(syncId);
+          }
+        }
+      });
+      for (const syncId of newSyncIds) {
+        this.accountUsageSubmissionInFlight.set(syncId, tracked);
+      }
+    }
+    await Promise.all([
+      ...new Set(uniqueSyncIds.map((syncId) => this.accountUsageSubmissionInFlight.get(syncId)).filter(Boolean))
+    ]);
+  }
+
+  private async sendUsageRefreshRequestsOnce(syncIds: readonly string[]): Promise<void> {
     const submission = { expiresAt: this.now() + ACCOUNT_USAGE_REFRESH_WAIT_MS };
     for (const id of syncIds) {
       this.accountUsageSubmissions.set(id, submission);
@@ -1829,7 +1851,7 @@ export class AccountSharingService implements vscode.Disposable {
     const snapshot = await pendingSnapshot;
     if (
       this.disposed || !this.enabled || this.options.ownsSharingLease?.() === false ||
-      snapshot?.status !== "ready" || !Number.isFinite(snapshot.calculatedAt)
+      !snapshot || snapshot.status === "loading" || !Number.isFinite(snapshot.calculatedAt)
     ) {
       return;
     }

@@ -80,7 +80,8 @@ export class ManagerControlClient {
           body: JSON.stringify(accountIds === undefined ? {} : { accountIds: [...accountIds] })
         },
         this.requestTimeoutMs(),
-        "Manager quota refresh request"
+        "Manager quota refresh request",
+        { proxy: "direct" }
       );
     } catch {
       return undefined;
@@ -115,7 +116,8 @@ export class ManagerControlClient {
           baseUrl + "/api/manager/jobs/" + encodeURIComponent(job.id),
           { headers: { authorization: "Bearer " + token } },
           this.requestTimeoutMs(),
-          "Manager quota refresh status request"
+          "Manager quota refresh status request",
+          { proxy: "direct" }
         );
       } catch {
         // The job was already accepted. Do not fall back to a second local

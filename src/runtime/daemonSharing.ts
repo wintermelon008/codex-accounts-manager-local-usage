@@ -68,7 +68,8 @@ export class DaemonSharing {
   }
 
   getView(): DaemonSharingView {
-    const enabled = this.service?.isEnabled() ?? true;
+    const enabled =
+      this.service?.isEnabled() ?? this.settings.get<boolean>("codexAccounts.accountSharing.enabled.v1") !== false;
     return {
       enabled,
       ready: Boolean(this.lease && this.service),
@@ -168,6 +169,7 @@ export class DaemonSharing {
       await service?.dispose();
     } finally {
       await lease?.release();
+      this.publish();
     }
   }
 

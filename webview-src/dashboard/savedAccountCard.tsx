@@ -185,6 +185,9 @@ export function SavedAccountCard(props: {
     syncPrimary &&
     props.sharedUsageRefreshAvailable === true &&
     account.tokenUsageSources?.some((source) => source.sourceRole === "follower" && source.syncId) === true;
+  const followerUsageRefreshPending = account.tokenUsageSources?.some(
+    (source) => source.sourceRole === "follower" && source.refreshStatus === "pending"
+  ) === true;
   const stopFlip = (event: Event): void => {
     event.stopPropagation();
   };
@@ -484,7 +487,7 @@ export function SavedAccountCard(props: {
                 iconOnly
                 label={copy.refreshBtn}
                 pending={props.refreshPending}
-                disabled={props.busy}
+                disabled={props.busy || followerUsageRefreshPending}
                 onClick={() =>
                   refreshFollowerUsage
                     ? onAction("refresh", account.id, { refreshFollowerUsage: true })

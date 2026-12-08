@@ -106,9 +106,15 @@ describe("saved account reauthorization key", () => {
     expect(collectText(tree)).toContain("等待设备更新");
     expect(buttons.every((node) => !node.props.label?.startsWith("更新从设备"))).toBe(true);
     const refresh = buttons.find((node) => node.props.label === "刷新配额");
-    expect(refresh?.props).toMatchObject({ disabled: false, iconOnly: true });
+    expect(refresh?.props).toMatchObject({ disabled: true, iconOnly: true });
     refresh?.props.onClick();
     expect(onAction).toHaveBeenCalledExactlyOnceWith("refresh", "selected-account", { refreshFollowerUsage: true });
+
+    const ready = renderCard("healthy", {
+      ...account,
+      tokenUsageSources: account.tokenUsageSources?.map((source) => ({ ...source, refreshStatus: undefined }))
+    }, false, props);
+    expect(ready.buttons.find((node) => node.props.label === "刷新配额")?.props.disabled).toBe(false);
 
     const expired = renderCard("healthy", account, false, { ...props, now: 100 });
     expect(collectText(expired.tree)).toContain("本次未收到更新");
