@@ -89,8 +89,10 @@ export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean)
     if (!isFileNotFound(error)) {
       throw error;
     }
+    return undefined;
   });
-  if (raw !== undefined && matches(parseStoredAuth(raw))) {
+  const fileAuth = parseStoredAuth(raw);
+  if (fileAuth && matches(fileAuth)) {
     await fs.rm(filePath, { force: true });
   }
 
@@ -99,7 +101,8 @@ export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean)
     const item = ["-s", CODEX_KEYCHAIN_SERVICE, "-a", account];
     try {
       const { stdout } = await runSecurity("security", ["find-generic-password", ...item, "-w"], { timeout: 5_000 });
-      if (matches(parseStoredAuth(stdout))) {
+      const keychainAuth = parseStoredAuth(stdout);
+      if (keychainAuth && matches(keychainAuth)) {
         await runSecurity("security", ["delete-generic-password", ...item], { timeout: 5_000 });
       }
     } catch (error) {
@@ -110,11 +113,15 @@ export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean)
   }
 }
 
-function parseStoredAuth(raw: string): CodexAuthFile {
+function parseStoredAuth(raw: string | undefined): CodexAuthFile | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
   try {
-    return JSON.parse(raw) as CodexAuthFile;
+    const auth = JSON.parse(raw) as CodexAuthFile;
+    return isRecord(auth) ? auth : undefined;
   } catch {
-    throw new Error("Unable to identify the stored Codex login");
+    return undefined;
   }
 }
 

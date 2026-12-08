@@ -1338,11 +1338,15 @@ export class AccountSharingService implements vscode.Disposable {
       }
       let local = this.state!.credentialSyncs.find((candidate) => candidate.syncId === remote.syncId);
       if (remote.state === "stopped") {
-        if (local?.role === "follower") {
-          await this.clearCredentialSyncLocally(local, true);
-          changed = true;
+        try {
+          if (local?.role === "follower") {
+            await this.clearCredentialSyncLocally(local, true);
+            changed = true;
+          }
+          await this.acknowledgeCredentialSyncStop(remote);
+        } catch (error) {
+          publishError ??= error;
         }
-        await this.acknowledgeCredentialSyncStop(remote);
         continue;
       }
 

@@ -1436,6 +1436,8 @@ export class AccountsRepository {
 
       try {
         await this.withAccountTokenWriteLease(accountId, async () => {
+          // A previous attempt may have removed the account from the pending index only.
+          await this.flushPendingSave({ throwOnError: true });
           this.invalidateIndexCache();
           const index = await this.readIndex();
           const account = index.accounts.find((entry) => entry.id === accountId);
@@ -1445,7 +1447,7 @@ export class AccountsRepository {
           }
           await this.clearAuthFileIf((auth) => matchesFollowerAuth(auth, account));
           await this.removeStoredAccount(index, accountId);
-          await this.flushPendingSave();
+          await this.flushPendingSave({ throwOnError: true });
         });
       } finally {
         await lease.release();
@@ -2217,8 +2219,8 @@ export class AccountsRepository {
     });
   }
 
-  private async flushPendingSave(): Promise<void> {
-    await flushPendingSave(this.state, async (index, baseIndex) => this.persistIndex(index, baseIndex));
+  private async flushPendingSave(options?: { throwOnError?: boolean }): Promise<void> {
+    await flushPendingSave(this.state, async (index, baseIndex) => this.persistIndex(index, baseIndex), options);
   }
 
   private async persistIndex(index: CodexAccountsIndex, baseIndex: CodexAccountsIndex): Promise<CodexAccountsIndex> {
@@ -2277,7 +2279,11 @@ export class AccountsRepository {
 
 function matchesFollowerAuth(auth: CodexAuthFile, account: CodexAccountRecord): boolean {
   const tokens = auth?.tokens;
-  if (!tokens?.id_token || !tokens.access_token || tokens.refresh_token?.trim() || auth.OPENAI_API_KEY) {
+  if (!tokens?.id_token || !tokens.access_token || auth.OPENAI_API_KEY) {
+    return false;
+  }
+  const refreshToken = tokens.refresh_token;
+  if (refreshToken != null && (typeof refreshToken !== "string" || refreshToken.trim())) {
     return false;
   }
   if (tokens.account_id && account.accountId && tokens.account_id !== account.accountId) {

@@ -174,7 +174,8 @@ export function markRecoveryPending(state: AccountsRepositoryState, index: Codex
 
 export async function flushPendingSave(
   state: AccountsRepositoryState,
-  persistIndex: (index: CodexAccountsIndex, baseIndex: CodexAccountsIndex) => Promise<CodexAccountsIndex>
+  persistIndex: (index: CodexAccountsIndex, baseIndex: CodexAccountsIndex) => Promise<CodexAccountsIndex>,
+  options: { throwOnError?: boolean } = {}
 ): Promise<void> {
   const snapshot = state.pendingSave;
   const baseSnapshot = state.pendingSaveBase;
@@ -217,6 +218,9 @@ export async function flushPendingSave(
       state.isDirty = false;
     }
   } catch (error) {
+    if (options.throwOnError) {
+      throw error;
+    }
     console.error("[codexAccounts] failed to persist accounts index:", error);
   }
 }

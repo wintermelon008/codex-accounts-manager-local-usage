@@ -52,3 +52,14 @@ it("checks the macOS Keychain identity separately from auth.json", async () => {
   security.mockImplementationOnce(() => { throw Object.assign(new Error("Item missing"), { code: 44 }); });
   await expect(clearAuthFileIf(matches)).resolves.toBeUndefined();
 });
+
+it("checks the macOS Keychain even when auth.json contains incomplete JSON", async () => {
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  await writeFile(getAuthJsonPath(), "{");
+  security.mockReturnValueOnce(auth("shared"));
+
+  await clearAuthFileIf(matches);
+
+  expect(await readFile(getAuthJsonPath(), "utf8")).toBe("{");
+  expect(security.mock.calls.map(([args]) => args[0])).toEqual(["find-generic-password", "delete-generic-password"]);
+});
