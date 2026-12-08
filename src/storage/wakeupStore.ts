@@ -1,6 +1,7 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { createHash, randomUUID } from "crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { lock, check } from "proper-lockfile";
 import { nextWakeupAt, validateWakeupTask, collectQuotaResetTimes } from "../domain/wakeup/schedule";
 import type { CodexAccountRecord } from "../core/types";
@@ -16,6 +17,7 @@ import { WAKEUP_GRACE_MS } from "../domain/wakeup/types";
 import { createKeyedMutex } from "../utils/concurrency";
 
 const LOCK_OPTIONS = { realpath: false, stale: 60_000, update: 10_000 };
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [20, 40, 80, 160, 320] as const;
 
 /** Shared by all VS Code windows and profiles on this machine. Contains no tokens. */
 export class WakeupStore {
@@ -458,7 +460,7 @@ export class WakeupStore {
           } finally {
             await file.close();
           }
-          await fs.rename(temporary, this.statePath);
+          await replaceStateFile(temporary, this.statePath);
         } finally {
           await fs.rm(temporary, { force: true });
         }
@@ -467,6 +469,25 @@ export class WakeupStore {
         await release();
       }
     });
+  }
+}
+
+async function replaceStateFile(temporary: string, destination: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rename(temporary, destination);
+      return;
+    } catch (error) {
+      const waitMs = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
+      if (
+        process.platform !== "win32" || waitMs === undefined ||
+        !(hasCode(error, "EPERM") || hasCode(error, "EACCES") || hasCode(error, "EBUSY"))
+      ) {
+        throw error;
+      }
+      // Retry the same atomic replacement while the state lock remains held.
+      await delay(waitMs);
+    }
   }
 }
 

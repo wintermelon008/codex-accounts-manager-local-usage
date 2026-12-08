@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
 import { createHash } from "crypto";
 import { WakeupStore } from "../src/storage/wakeupStore";
 import type { WakeupTaskInput } from "../src/domain/wakeup/types";
+
+vi.mock("fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs/promises")>();
+  return { ...actual, rename: vi.fn(actual.rename) };
+});
 
 const input: WakeupTaskInput = {
   name: "Morning",
@@ -58,6 +63,22 @@ describe("shared wakeup storage", () => {
     const state = await store.read();
     expect(state.tasks).toHaveLength(8);
     expect(new Set(state.tasks.map((task) => task.id)).size).toBe(8);
+  });
+  it("saves Wakeup state when Windows temporarily blocks replacement of tasks.json", async () => {
+    await store.saveTask(input, now);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const rename = vi.mocked(fs.rename);
+    const busy = Object.assign(new Error("Fixture Windows sharing violation"), { code: "EPERM" });
+    rename.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      await store.saveTask({ ...input, name: "Second" }, now);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      rename.mockReset();
+    }
+    expect((await store.read()).tasks.map((task) => task.name)).toEqual(["Morning", "Second"]);
+    expect(await fs.readdir(directory)).toEqual(["tasks.json"]);
   });
   it("reads existing calendar tasks and protects interval schedules from older extension hosts", async () => {
     const calendar = await store.saveTask(input, now);
