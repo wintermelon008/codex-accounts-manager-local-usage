@@ -269,8 +269,12 @@ describe("wakeup execution", () => {
     await expect(owner.runNow(task.id)).rejects.toThrow("automatic quota countdown");
     expect(execute).not.toHaveBeenCalled();
 
+    const resumedPoll = vi.spyOn(owner, "poll");
     owner.setExecutionEnabled(true);
-    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
+    expect(resumedPoll).toHaveBeenCalledOnce();
+    await resumedPoll.mock.results[0]?.value;
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect((await store.read()).history).toMatchObject([{ status: "success" }]);
   });
   it("allows a manual test while paused without changing the next scheduled time", async () => {
     const task = await store.saveTask({ ...input, enabled: false }, before);
