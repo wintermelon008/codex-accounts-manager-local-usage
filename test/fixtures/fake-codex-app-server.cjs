@@ -107,15 +107,18 @@ function handleLine(line) {
         `thread-${++turnSequence}`;
       const thread = {
         id: threadId,
+        preview: "",
+        turns: [],
         ...(message.params && message.params.ephemeral === true ? { ephemeral: true } : {}),
         ...(message.params && message.params.testSubagent === true && message.params.testHideThreadMetadata !== true
           ? { parentThreadId: "parent-thread", source: { subagent: "test" } }
           : {})
       };
-      if (!(message.params && message.params.testSuppressThreadStarted === true)) {
+      if (message.params?.testRespondBeforeStarted) respond(message.id, { thread });
+      if (!message.params?.testSuppressThreadStarted) {
         emit({ method: "thread/started", params: { thread } });
       }
-      respond(message.id, { thread });
+      if (!message.params?.testRespondBeforeStarted) respond(message.id, { thread });
       break;
     }
     case "turn/start": {

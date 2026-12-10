@@ -268,6 +268,36 @@ it("keeps the last real exchange time and state file when the listening peer pol
   expect(host.service.getDashboardView().lastSyncAt).toBe(syncedAt);
 });
 
+it("refreshes direct usage from a second window while the first window owns the listener", async () => {
+  const [primary, follower] = await Promise.all([createDevice(), createDevice()]);
+  await primary.service.configureDirect(await availableAddress());
+  await pair(primary, follower);
+  const accountId = await addAccount(primary, "multi-window-usage");
+  await primary.service.startCredentialSyncWithPeer([accountId], follower.id);
+  await follower.service.poll();
+  await follower.recordUsage(accountId, 42);
+
+  const secondRepo = new AccountsRepository(primary.context);
+  await secondRepo.init();
+  const secondWindow = new DeviceSharingService(primary.context, secondRepo, vi.fn());
+  devices.push({ service: secondWindow, repo: secondRepo });
+  await secondWindow.initialize();
+  await secondWindow.poll();
+  const source = secondWindow.getDashboardView().accountUsageSources?.find((entry) => entry.accountId === accountId);
+  expect(source).toBeDefined();
+  await secondWindow.refreshRemoteAccountUsage(accountId, source!.syncId);
+  expect(secondWindow.getDashboardView().accountUsageSources).toMatchObject([{ refreshStatus: "pending" }]);
+
+  await expect.poll(async () => {
+    await primary.service.poll();
+    await follower.service.poll();
+    await primary.service.poll();
+    await secondWindow.poll();
+    return secondWindow.getDashboardView().accountUsageSources;
+  }).toMatchObject([{ refreshStatus: "updated", lifetimeTokenUsage: { totalTokens: 42 } }]);
+  expect(secondWindow.getDashboardView().accountUsageSources).toEqual(primary.service.getDashboardView().accountUsageSources);
+});
+
 it("exchanges credentials and independent usage on three pairs while a third device is offline", async () => {
   const [a, b, c] = await Promise.all([createDevice(), createDevice(), createDevice()]);
   await a.service.configureDirect(await availableAddress());

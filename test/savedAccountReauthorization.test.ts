@@ -106,7 +106,7 @@ describe("saved account reauthorization key", () => {
     expect(collectText(tree)).toContain("等待设备更新");
     expect(buttons.every((node) => !node.props.label?.startsWith("更新从设备"))).toBe(true);
     const refresh = buttons.find((node) => node.props.label === "刷新配额");
-    expect(refresh?.props).toMatchObject({ disabled: true, iconOnly: true });
+    expect(refresh?.props).toMatchObject({ disabled: false, iconOnly: true });
     refresh?.props.onClick();
     expect(onAction).toHaveBeenCalledExactlyOnceWith("refresh", "selected-account", { refreshFollowerUsage: true });
 
@@ -118,9 +118,34 @@ describe("saved account reauthorization key", () => {
 
     const expired = renderCard("healthy", account, false, { ...props, now: 100 });
     expect(collectText(expired.tree)).toContain("本次未收到更新");
+    const refreshButton = (card: ReturnType<typeof renderCard>) =>
+      card.buttons.find((node) => node.props.label === "刷新配额");
+    expect(refreshButton(expired)?.props.disabled).toBe(false);
+
+    // A queued offline peer has no expiry. It must never lock local quota refresh.
+    const queued = { ...account, tokenUsageSources: account.tokenUsageSources?.map((source) => ({
+      ...source, refreshExpiresAt: undefined
+    })) };
+    expect(refreshButton(renderCard("healthy", queued, false, props))?.props.disabled).toBe(false);
+    expect(refreshButton(renderCard("healthy", queued, true, { ...props, refreshPending: true }))?.props.disabled)
+      .toBe(true);
     const follower = renderCard("healthy", { ...account, credentialSyncRole: "follower" }, false, props);
     follower.buttons.find((node) => node.props.label === "刷新配额")?.props.onClick();
     expect(follower.onAction).toHaveBeenCalledExactlyOnceWith("refresh", "selected-account");
+  });
+
+  it.each(["Enter", " "])("only intercepts %j when the card itself has focus", (key) => {
+    const { tree } = renderCard("healthy");
+    const sides = tree.props.children.props.children as VNode<{ onKeyDown: (event: KeyboardEvent) => void }>[];
+    const face = {};
+    for (const side of sides) {
+      const preventDefault = vi.fn();
+      const event = { key, currentTarget: face, target: {}, preventDefault };
+      side.props.onKeyDown(event as unknown as KeyboardEvent);
+      expect(preventDefault).not.toHaveBeenCalled();
+      side.props.onKeyDown({ ...event, target: face } as unknown as KeyboardEvent);
+      expect(preventDefault).toHaveBeenCalledOnce();
+    }
   });
 
   it("renders primary and follower usage as separate card rows", () => {

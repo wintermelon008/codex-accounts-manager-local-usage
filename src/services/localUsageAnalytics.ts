@@ -49,7 +49,7 @@ const SUBAGENT_INHERITED_HISTORY_MIN_TOKEN_EVENTS = 16;
 // Legacy lookup callers can see the same quota reset boundary a few seconds
 // apart across adjacent token events. A real five-hour or long-term quota
 // reset is much farther away, so keep one minute of room for that jitter.
-const ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS = 60;
+export const ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS = 60;
 const LOCAL_USAGE_EVENT_MARKER =
   /"type"\s*:\s*"(?:session_meta|turn_context|token_count|inter_agent_communication_metadata|task_started)"/;
 const ZONED_DATE_TIME_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
@@ -1238,7 +1238,7 @@ function serializeAccountUsageWindows(
   for (const [accountId, windows] of windowsByAccount) {
     serialized[accountId] = [...windows.values()]
       .map(cloneAccountUsageWindow)
-      .sort((a, b) => a.window.localeCompare(b.window) || a.resetAt - b.resetAt);
+      .sort(compareAccountUsageWindows);
   }
   return serialized;
 }
@@ -1297,22 +1297,24 @@ function mergeAccountUsageWindow(
     windowsByAccount.set(accountId, accountWindows);
   }
 
-  const existingEntry = [...accountWindows.entries()].find(
-    ([, window]) =>
-      window.window === candidate.window &&
-      Math.abs(window.resetAt - candidate.resetAt) <= ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS
-  );
-  if (!existingEntry) {
-    accountWindows.set(`${candidate.window}:${candidate.resetAt}`, cloneAccountUsageWindow(candidate));
+  // Each event belongs to one exact reset bucket. Nearby reset timestamps can
+  // represent the same quota period, but their buckets contain different events.
+  const key = `${candidate.window}:${candidate.resetAt}`;
+  const existing = accountWindows.get(key);
+  if (!existing) {
+    accountWindows.set(key, cloneAccountUsageWindow(candidate));
     return;
   }
 
-  const [key, existing] = existingEntry;
   const selected = candidate.totalTokens >= existing.totalTokens ? candidate : existing;
   accountWindows.set(key, {
     ...cloneAccountUsageWindow(selected),
     lastObservedAt: Math.max(existing.lastObservedAt, candidate.lastObservedAt)
   });
+}
+
+function compareAccountUsageWindows(a: AccountTokenUsageWindow, b: AccountTokenUsageWindow): number {
+  return a.window.localeCompare(b.window) || a.resetAt - b.resetAt;
 }
 
 function cloneAccountUsageWindow(window: AccountTokenUsageWindow): AccountTokenUsageWindow {
@@ -1332,11 +1334,16 @@ function aggregateAccountLifetimeUsage(
     const aggregate: DashboardAccountLifetimeTokenUsageViewModel = {
       ...emptyTotals(),
       byModel: [],
-      windowCount: windows.length,
+      windowCount: 0,
       lastObservedAt: 0
     };
     const modelBuckets = new Map<string, DashboardLocalUsageModelViewModel>();
-    for (const window of windows) {
+    let period: AccountTokenUsageWindow | undefined;
+    for (const window of [...windows].sort(compareAccountUsageWindows)) {
+      if (period?.window !== window.window || window.resetAt - period.resetAt > ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS) {
+        aggregate.windowCount += 1;
+        period = window;
+      }
       addTotals(aggregate, window);
       aggregate.lastObservedAt = Math.max(aggregate.lastObservedAt ?? 0, window.lastObservedAt);
       for (const modelUsage of window.byModel) {
@@ -1709,7 +1716,7 @@ function readBoundedString(value: unknown, maxLength: number): string | undefine
   return typeof value === "string" && value.length > 0 && value.length <= maxLength ? value : undefined;
 }
 
-function emptyTotals(): MutableTotals {
+export function emptyTotals(): MutableTotals {
   return {
     inputTokens: 0,
     cachedInputTokens: 0,
@@ -1719,7 +1726,7 @@ function emptyTotals(): MutableTotals {
   };
 }
 
-function addTotals(target: MutableTotals, usage: DashboardLocalUsageTokenTotals): void {
+export function addTotals(target: MutableTotals, usage: DashboardLocalUsageTokenTotals): void {
   target.inputTokens += usage.inputTokens;
   target.cachedInputTokens += usage.cachedInputTokens;
   target.outputTokens += usage.outputTokens;

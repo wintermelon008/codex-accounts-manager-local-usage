@@ -52,6 +52,7 @@ type Message = {
     id?: string;
     method?: string;
     threadId?: string;
+    thread?: { id: string };
     serviceTier?: string;
     modelProviders?: string[] | null;
     turnId?: string;
@@ -723,6 +724,13 @@ describe("CodexHotSwitchBridge", () => {
         )
       ).toHaveLength(1);
 
+      const started = (threadId: string) => (message: Message) =>
+        message.method === "thread/started" && message.params?.thread?.id === threadId;
+      shim.stdin.write(`${JSON.stringify({
+        id: "owner-prewarm", method: "thread/start", params: { testThreadId: "owner-empty" }
+      })}\n`);
+      await messages.next(started("owner-empty"));
+
       second.stdin.write(
         `${JSON.stringify({
           id: "attached-thread-start",
@@ -750,13 +758,36 @@ describe("CodexHotSwitchBridge", () => {
         `${JSON.stringify({
           id: "third-thread-start",
           method: "thread/start",
-          params: { testThreadId: "third-thread" }
+          params: { testThreadId: "third-thread", testRespondBeforeStarted: true }
         })}\n`
       );
       await expect(thirdMessages.next((message) => message.id === "third-thread-start")).resolves.toMatchObject({
         id: "third-thread-start",
         result: { thread: { id: "third-thread" } }
       });
+
+      await thirdMessages.next(started("third-thread"));
+      await attachedMessages.next(started("attached-thread"));
+      expect(messages.all.filter(started("attached-thread"))).toHaveLength(0);
+      expect(messages.all.filter(started("third-thread"))).toHaveLength(0);
+      expect(attachedMessages.all.filter(started("owner-empty"))).toHaveLength(0);
+      expect(attachedMessages.all.filter(started("third-thread"))).toHaveLength(0);
+
+      // Fork discovery stays immediate even when the fork has an empty preview.
+      second.stdin.write(`${JSON.stringify({
+        id: "fork-empty", method: "thread/fork", params: { threadId: "attached-thread", testThreadId: "fork" }
+      })}\n`);
+      await Promise.all([messages, attachedMessages, thirdMessages].map((client) => client.next(started("fork"))));
+
+      shim.stdin.write(`${JSON.stringify({ id: "fail-first-turn", method: "test/failNextTurnStartWithUnauthorized" })}\n`);
+      await messages.next((message) => message.id === "fail-first-turn");
+      second.stdin.write(`${JSON.stringify({
+        id: "rejected-first-turn", method: "turn/start", params: { threadId: "attached-thread", input: [] }
+      })}\n`);
+      await expect(attachedMessages.next((message) => message.id === "rejected-first-turn"))
+        .resolves.toHaveProperty("error");
+      expect(messages.all.filter(started("attached-thread"))).toHaveLength(0);
+      expect(thirdMessages.all.filter(started("attached-thread"))).toHaveLength(0);
 
       second.stdin.write(
         `${JSON.stringify({
@@ -800,10 +831,27 @@ describe("CodexHotSwitchBridge", () => {
         )
       ).toBe(false);
 
+      for (const collector of [messages, attachedMessages, thirdMessages]) {
+        for (const id of ["attached-thread", "third-thread"]) {
+          await collector.next(started(id));
+          expect(collector.all.filter(started(id))).toHaveLength(1);
+        }
+      }
+      expect(thirdMessages.all.filter(started("owner-empty"))).toHaveLength(0);
+
       second.stdin.write(`${JSON.stringify({ id: "attached-turn-complete", method: "test/complete", params: {} })}\n`);
       await attachedMessages.next((message) => message.id === "attached-turn-complete");
       third.stdin.write(`${JSON.stringify({ id: "third-turn-complete", method: "test/complete", params: {} })}\n`);
       await thirdMessages.next((message) => message.id === "third-turn-complete");
+
+      // The owner can also start real work after prewarming. Both peers discover it once.
+      shim.stdin.write(`${JSON.stringify({
+        id: "owner-first-turn", method: "turn/start", params: { threadId: "owner-empty", input: [] }
+      })}\n`);
+      await Promise.all([attachedMessages, thirdMessages].map((client) => client.next(started("owner-empty"))));
+      expect(messages.all.filter(started("owner-empty"))).toHaveLength(1);
+      shim.stdin.write(`${JSON.stringify({ id: "owner-turn-complete", method: "test/complete", params: {} })}\n`);
+      await messages.next((message) => message.id === "owner-turn-complete");
 
       const previousOwnerPath = process.env.CODEX_ACCOUNTS_RUNTIME_OWNER_PATH;
       process.env.CODEX_ACCOUNTS_RUNTIME_OWNER_PATH = ownerPath;

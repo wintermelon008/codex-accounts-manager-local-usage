@@ -8,6 +8,7 @@ import { createKeyedMutex } from "../utils/concurrency";
 import { isRetriableNetworkError } from "../utils/network";
 import { AccountSharingService, SHARING_POLL_INTERVAL_MS, type SharingServiceOptions } from "./accountSharingService";
 import { PeerSharing, defaultPeerListenUrl, type PeerContact } from "./peerSharing";
+import { readPeerFile } from "./peerFiles";
 import type { SharingContext, SharingEditor } from "./sharingHost";
 import { DIRECT_MIGRATION_SCHEMA, type CredentialSyncRecord, type DirectMigrationMessage, type SharingPublicProfile } from "./types";
 
@@ -23,6 +24,7 @@ export class DeviceSharingService implements vscode.Disposable {
   private direct?: PeerSharing;
   private directDirectory?: string;
   private readonly sessions = new Map<string, AccountSharingService>();
+  private readonly usageObservers = new Map<string, AccountSharingService>();
   private readonly opening = new Map<string, Promise<AccountSharingService>>();
   private timer?: NodeJS.Timeout;
   private ownership?: SharedFileLease;
@@ -90,7 +92,7 @@ export class DeviceSharingService implements vscode.Disposable {
     const view = this.legacy.getDashboardView();
     const peers = new Map(view.peers.map((peer) => [peer.userId, peer]));
     const pendingRequests = [...view.pendingRequests];
-    const sessionViews = new Map([...this.sessions].map(([id, service]) => [id, service.getDashboardView()] as const));
+    const sessionViews = new Map([...this.usageObservers, ...this.sessions].map(([id, service]) => [id, service.getDashboardView()] as const));
     const directViews = [...sessionViews.values()];
     const hasDirectPeers = this.direct?.contacts.some((peer) => peer.state === "trusted") === true;
     for (const { profile, state, url, note, migration } of this.direct?.contacts ?? []) {
@@ -263,8 +265,15 @@ export class DeviceSharingService implements vscode.Disposable {
   }
 
   async refreshRemoteAccountUsage(accountId: string, syncId?: string): Promise<void> {
-    await this.loadSessionsForAction();
-    const services = this.services().filter((service) => service.getCredentialSyncs().some((sync) =>
+    const direct = this.direct?.hasConfiguration ? await this.acquireDirect() : undefined;
+    if (direct) {
+      await this.loadSessionsForAction();
+    } else {
+      await this.reloadUsageObservers();
+    }
+    await this.legacy.reloadUsageView();
+    const directServices = direct ? this.sessions : this.usageObservers;
+    const services = [this.legacy, ...directServices.values()].filter((service) => service.getCredentialSyncs().some((sync) =>
       sync.role === "primary" && sync.state === "active" && sync.accountIds.includes(accountId) && (!syncId || sync.syncId === syncId)
     ));
     if (services.length === 0) {
@@ -537,7 +546,9 @@ export class DeviceSharingService implements vscode.Disposable {
   private stopDirect(): Promise<void> {
     clearInterval(this.timer);
     this.timer = undefined;
-    return this.releaseDirect();
+    const observers = [...this.usageObservers.values()];
+    this.usageObservers.clear();
+    return Promise.allSettled([this.releaseDirect(), ...observers.map((service) => service.dispose())]).then(() => undefined);
   }
 
   private releaseDirect(): Promise<void> {
@@ -558,12 +569,17 @@ export class DeviceSharingService implements vscode.Disposable {
   }
 
   private async pollDirect(): Promise<void> {
-    if (!this.isEnabled() || !this.direct?.hasConfiguration) {
+    if (!this.isEnabled() || !this.directDirectory) {
       return;
     }
     try {
+      if (!this.direct?.hasConfiguration) {
+        const book = await this.readDirectBook();
+        if (!book?.listenUrl && !book?.contacts.length) return;
+      }
       const direct = await this.acquireDirect();
       if (!direct) {
+        await this.reloadUsageObservers();
         return;
       }
       await direct.start().then(() => this.setDirectError(undefined), (error: unknown) => this.setDirectError(error));
@@ -608,6 +624,45 @@ export class DeviceSharingService implements vscode.Disposable {
     }
   }
 
+  private async reloadUsageObservers(): Promise<void> {
+    if (!this.direct || !this.directDirectory || this.disposed) {
+      return;
+    }
+    const book = await this.readDirectBook();
+    const trusted = new Map((book?.contacts ?? [])
+      .filter((contact) => contact.state === "trusted")
+      .map((contact) => [contact.profile.userId, contact]));
+    for (const [id, observer] of this.usageObservers) {
+      if (!trusted.has(id)) {
+        this.usageObservers.delete(id);
+        await observer.dispose();
+        this.onChanged();
+      }
+    }
+    for (const [id, contact] of trusted) {
+      const existing = this.usageObservers.get(id);
+      if (existing) {
+        await existing.reloadUsageView();
+        continue;
+      }
+      const observer = this.createSession(this.direct, contact, true);
+      try {
+        await observer.initialize(true);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      if (!this.disposed && !this.usageObservers.has(id)) {
+        this.usageObservers.set(id, observer);
+        this.onChanged();
+      }
+    }
+  }
+
+  private readDirectBook(): Promise<{ listenUrl?: string; contacts: PeerContact[] } | undefined> {
+    return readPeerFile(path.join(this.directDirectory!, "peers.json"));
+  }
+
   private async openSession(id: string): Promise<AccountSharingService> {
     const direct = await this.requireDirect();
     const contact = direct.contacts.find((peer) => peer.profile.userId === id && peer.state === "trusted");
@@ -632,10 +687,11 @@ export class DeviceSharingService implements vscode.Disposable {
     return opening;
   }
 
-  private createSession(direct: PeerSharing, contact: PeerContact): AccountSharingService {
+  private createSession(direct: PeerSharing, contact: PeerContact, readOnly = false): AccountSharingService {
     const id = contact.profile.userId;
     const service: AccountSharingService = new AccountSharingService(this.context, this.repo, this.onChanged, {
       ...this.options,
+      ...(readOnly ? { ownsSharingLease: () => false, retainUsageRequests: true } : {}),
       serializeImports: (operation) => this.imports.runExclusive("imports", operation),
       findOtherSync: (accountId) => this.findOtherSync(accountId, service),
       direct: {

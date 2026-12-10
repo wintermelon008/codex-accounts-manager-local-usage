@@ -185,14 +185,11 @@ export function SavedAccountCard(props: {
     syncPrimary &&
     props.sharedUsageRefreshAvailable === true &&
     account.tokenUsageSources?.some((source) => source.sourceRole === "follower" && source.syncId) === true;
-  const followerUsageRefreshPending = account.tokenUsageSources?.some(
-    (source) => source.sourceRole === "follower" && source.refreshStatus === "pending"
-  ) === true;
   const stopFlip = (event: Event): void => {
     event.stopPropagation();
   };
   const handleFlipKey = (event: KeyboardEvent, nextFlipped: boolean): void => {
-    if (event.key !== "Enter" && event.key !== " ") {
+    if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) {
       return;
     }
 
@@ -487,7 +484,7 @@ export function SavedAccountCard(props: {
                 iconOnly
                 label={copy.refreshBtn}
                 pending={props.refreshPending}
-                disabled={props.busy || followerUsageRefreshPending}
+                disabled={props.busy}
                 onClick={() =>
                   refreshFollowerUsage
                     ? onAction("refresh", account.id, { refreshFollowerUsage: true })
@@ -746,7 +743,7 @@ function formatLifetimeTokenUsage(
     return lang === "zh" ? "暂无记录" : lang === "zh-hant" ? "暫無記錄" : "No record";
   }
   const price = estimateStandardApiCost(usage.byModel);
-  return `${(usage.totalTokens / 1_000_000).toFixed(2)}M ($${price.amountUsd.toFixed(2)})`;
+  return `${formatCompactTokenCount(usage.totalTokens)} ($${price.amountUsd.toFixed(2)})`;
 }
 
 function resolveBackStatus(account: DashboardAccountViewModel, lang: DashboardState["lang"]): string {

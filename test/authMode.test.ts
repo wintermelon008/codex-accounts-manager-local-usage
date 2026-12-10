@@ -1,11 +1,23 @@
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCodexImportFile, writeAuthFile } from "../src/codex/authFile";
 import { buildAccountStorageId, readCurrentAuthAccountStorageId } from "../src/utils/accountIdentity";
 import type { CodexAccountRecord, CodexTokens } from "../src/core/types";
 import { toSharedAccountJson } from "../src/storage/sharedAccounts";
+
+// These cases verify auth.json serialization. Keep macOS credential writes
+// inside the fixture, including when the login keychain is locked.
+vi.mock("child_process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("child_process")>(),
+  execFile: (command: string, args: string[], done: (error: Error | null) => void) => {
+    if (command !== "security" || args[0] !== "add-generic-password") {
+      throw new Error("Unexpected credential command in auth.json fixture");
+    }
+    done(null);
+  }
+}));
 
 function createTokens(): CodexTokens {
   return {

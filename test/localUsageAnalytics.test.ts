@@ -1174,6 +1174,41 @@ describe("scanLocalUsageSessions", () => {
     expect(
       findAccountTokenUsageWindow(result.accountTokenUsage, "local-account", "weekly", resetAt + 62)
     ).toBeUndefined();
+
+    const storagePath = path.join(root, "storage");
+    await mkdir(storagePath);
+    const previousWindow = result.accountTokenUsage.windowsByAccount["local-account"]!.find(
+      (window) => window.totalTokens === 100
+    );
+    expect(previousWindow).toBeDefined();
+    await writeFile(path.join(storagePath, ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME), JSON.stringify({
+      schemaVersion: 5,
+      snapshot: {
+        ...result.accountTokenUsage,
+        lifetimeWindowsByAccount: { "local-account": [previousWindow] },
+        lifetimeByAccount: undefined
+      }
+    }));
+    const service = new LocalUsageAnalyticsService({
+      globalStoragePath: storagePath,
+      sessionsPath,
+      usageAttributionDirectory: attributionDirectory,
+      timeZone: TIME_ZONE,
+      now: () => now
+    });
+
+    await expect(readCachedAccountTokenUsage(storagePath)).resolves.toMatchObject({
+      lifetimeByAccount: { "local-account": { totalTokens: 100 } }
+    });
+    const refreshedUsage = await service.refreshAccountTokenUsage(1_000);
+    expect(refreshedUsage.lifetimeByAccount?.["local-account"]).toMatchObject({
+      totalTokens: 150,
+      windowCount: 1,
+      byModel: [expect.objectContaining({ totalTokens: 150 })]
+    });
+    await expect(service.refreshAccountTokenUsage(1_000)).resolves.toMatchObject({
+      lifetimeByAccount: { "local-account": { totalTokens: 150 } }
+    });
   });
 });
 

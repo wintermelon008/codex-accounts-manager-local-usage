@@ -32,7 +32,7 @@ import { LocalUsageAnalyticsService, scanLocalUsageAndAccountTokenUsage } from "
 import { encryptSharingPayload, type SharingKeyMaterial } from "../src/sharing/crypto";
 import { ACCOUNT_USAGE_PACKAGE_SCHEMA } from "../src/sharing/types";
 import type { CodexAccountRecord, SharedCodexAccountJson } from "../src/core/types";
-import type { CredentialSyncRecord, SharingLease, SharingPeer, SharingTransfer } from "../src/sharing/types";
+import type { AccountUsageReadRequest, CredentialSyncRecord, SharingLease, SharingPeer, SharingTransfer } from "../src/sharing/types";
 import { createSharingRelay } from "../integrations/manager-gateway/src/sharing-relay.mjs";
 import { createGatewayServer, listen } from "../integrations/manager-gateway/src/server.mjs";
 
@@ -476,12 +476,12 @@ describe("AccountSharingService follower usage refresh", () => {
     const useSessionAttribution = attributionSource === "account-scoped session";
     await Promise.all([mkdir(sessionsPath), mkdir(attributionDirectory)]);
     const rollout = path.join(sessionsPath, "rollout.jsonl");
-    const usageEvent = (totalTokens: number) => ({
+    const usageEvent = (totalTokens: number, observedResetAt = resetAt) => ({
       type: "event_msg",
       timestamp: new Date(now - 1_000).toISOString(),
       payload: {
         type: "token_count",
-        rate_limits: { primary: { resets_at: resetAt, window_minutes: 300 } },
+        rate_limits: { primary: { resets_at: observedResetAt, window_minutes: 300 } },
         info: { last_token_usage: { input_tokens: totalTokens - 12, output_tokens: 12, total_tokens: totalTokens } }
       }
     });
@@ -520,7 +520,7 @@ describe("AccountSharingService follower usage refresh", () => {
         }
         return fetch(input, init);
       });
-      const createDevice = async (name: string) => {
+      const createDevice = async (name: string, savedToken?: string) => {
         const storage = path.join(directory, name);
         const usageAnalytics = new LocalUsageAnalyticsService({
           globalStoragePath: storage,
@@ -551,7 +551,7 @@ describe("AccountSharingService follower usage refresh", () => {
         devices.push(service);
         await service.initialize();
         const profile = service.getProfile();
-        const { mailboxToken } = await relay.registerProfile(profile, "test-enroll");
+        const mailboxToken = savedToken ?? (await relay.registerProfile(profile, "test-enroll")).mailboxToken;
         const runtime = service as unknown as {
           state: { credentialSyncs: CredentialSyncRecord[]; peers: SharingPeer[] };
           keys: SharingKeyMaterial;
@@ -559,6 +559,8 @@ describe("AccountSharingService follower usage refresh", () => {
           relayRegistrationValidatedAt: number;
           pollCredentialSyncs: () => Promise<void>;
           publishCredentialSyncRecord: () => Promise<void>;
+          persistState: () => Promise<void>;
+          processIncomingAccountUsageRequests: (requests: AccountUsageReadRequest[]) => void;
           accountUsageResponseInFlight: Map<string, Promise<void>>;
           accountUsagePublishInFlight: Map<string, Promise<void>>;
           accountUsageAckInFlight: Map<string, Promise<void>>;
@@ -568,7 +570,9 @@ describe("AccountSharingService follower usage refresh", () => {
         return { service, profile, runtime, mailboxToken, scan };
       };
       const primary = await createDevice("primary");
+      const otherPrimaryWindow = await createDevice("primary", primary.mailboxToken);
       const online = await createDevice("online");
+      const otherFollowerWindow = await createDevice("online", online.mailboxToken);
       const offline = await createDevice("offline");
       vi.spyOn(primary.service, "poll").mockResolvedValue(undefined);
       vi.spyOn(primary.runtime, "publishCredentialSyncRecord").mockResolvedValue(undefined);
@@ -588,23 +592,45 @@ describe("AccountSharingService follower usage refresh", () => {
           ...sync, role: "follower", peerUserId: primary.profile.userId, acknowledgedVersion: 1
         });
       }
+      await Promise.all([primary.runtime.persistState(), online.runtime.persistState()]);
+      await otherFollowerWindow.service.reloadUsageView();
       const rows = () => primary.service.getDashboardView().accountUsageSources;
       expect(rows()).toMatchObject([{ syncId: "usage-sync-online" }, { syncId: "usage-sync-offline" }]);
 
       await primary.service.refreshRemoteAccountUsage(accountId);
       expect(rows()).toMatchObject([{ refreshStatus: "pending" }, { refreshStatus: "pending" }]);
+      const capturedRequests = await relay.listIncomingUsageReadRequests(online.profile.userId, online.mailboxToken);
       await online.runtime.pollCredentialSyncs();
       await Promise.all(online.runtime.accountUsageResponseInFlight.values());
       await Promise.all(online.runtime.accountUsagePublishInFlight.values());
       expect(online.scan).toHaveBeenCalledOnce();
+      otherFollowerWindow.runtime.processIncomingAccountUsageRequests(capturedRequests);
+      await Promise.all(otherFollowerWindow.runtime.accountUsageResponseInFlight.values());
+      expect(otherFollowerWindow.scan).not.toHaveBeenCalled();
 
       const publishTime = now - 1_000;
+      const legacyPeriod = {
+        status: "tracking",
+        window: "weekly",
+        resetAt: resetAt + 7 * 24 * 60 * 60,
+        calculatedAt: publishTime,
+        inputTokens: 27_904_221,
+        cachedInputTokens: 26_677_504,
+        outputTokens: 112_715,
+        reasoningOutputTokens: 28_857,
+        totalTokens: 28_016_936,
+        byModel: []
+      } as const;
       const offlineSnapshot = {
         schema: ACCOUNT_USAGE_PACKAGE_SCHEMA,
         syncId: "usage-sync-offline",
         revision: publishTime,
         calculatedAt: publishTime,
-        accounts: [{ accountId }]
+        accounts: [{
+          accountId,
+          tokenUsage: legacyPeriod,
+          lifetimeTokenUsage: { ...legacyPeriod, totalTokens: 9_488_380, windowCount: 3 }
+        }]
       };
       const encryptOffline = (payload: unknown) => encryptSharingPayload(
         payload, offline.runtime.keys, offline.profile.userId, primary.profile.userId,
@@ -616,11 +642,27 @@ describe("AccountSharingService follower usage refresh", () => {
         eventId: "automatic-usage-update",
         envelope: encryptOffline(offlineSnapshot)
       }, offline.mailboxToken);
+      // The second window opened before these relationships existed. A stale
+      // poll must leave the response and automatic update on the Relay.
+      await otherPrimaryWindow.runtime.pollCredentialSyncs();
+      await Promise.all(otherPrimaryWindow.runtime.accountUsageAckInFlight.values());
+      expect(await relay.listSentUsageReadRequests(primary.profile.userId, primary.mailboxToken)).toContainEqual(
+        expect.objectContaining({ syncId: "usage-sync-online", state: "responded" })
+      );
+      expect(await relay.listIncomingUsageUpdates(primary.profile.userId, primary.mailboxToken)).toContainEqual(
+        expect.objectContaining({ syncId: "usage-sync-offline", revision: publishTime })
+      );
+      await otherPrimaryWindow.runtime.persistState();
+      expect(otherPrimaryWindow.service.getCredentialSyncs().map((sync) => sync.syncId)).toEqual([
+        "usage-sync-online", "usage-sync-offline"
+      ]);
       await primary.runtime.pollCredentialSyncs();
       expect(rows()).toMatchObject([
         { refreshStatus: "updated", calculatedAt: staticTime, tokenUsage: { totalTokens: 42 } },
-        { refreshStatus: "pending", calculatedAt: publishTime }
+        { refreshStatus: "pending", calculatedAt: publishTime, lifetimeTokenUsage: { totalTokens: 28_016_936 } }
       ]);
+      await otherPrimaryWindow.service.reloadUsageView();
+      expect(otherPrimaryWindow.service.getDashboardView().accountUsageSources).toEqual(rows());
       expect(primary.scan).not.toHaveBeenCalled();
       expect(offline.scan).not.toHaveBeenCalled();
 
@@ -662,7 +704,7 @@ describe("AccountSharingService follower usage refresh", () => {
 
       now += 1;
       const secondScanAt = now;
-      await appendFile(rollout, JSON.stringify(usageEvent(51)) + "\n");
+      await appendFile(rollout, JSON.stringify(usageEvent(51, resetAt + 18)) + "\n");
       rejectNextUsageUpdate = true;
       await pollFollower();
       expect(online.scan).toHaveBeenCalledTimes(3);
@@ -674,7 +716,7 @@ describe("AccountSharingService follower usage refresh", () => {
       expect(online.scan).toHaveBeenCalledTimes(3);
       await primary.runtime.pollCredentialSyncs();
       expect(rows()).toMatchObject([
-        { calculatedAt: secondScanAt, tokenUsage: { totalTokens: 93 } },
+        { calculatedAt: secondScanAt, tokenUsage: { totalTokens: 93 }, lifetimeTokenUsage: { totalTokens: 93 } },
         { calculatedAt: publishTime }
       ]);
       await Promise.all(primary.runtime.accountUsageAckInFlight.values());

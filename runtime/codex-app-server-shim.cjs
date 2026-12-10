@@ -198,6 +198,9 @@ const clientPendingRequestIds = new Map();
 const clientReplayableAuthReads = new Map();
 const clientServerRequestIds = new Set();
 const pendingThreadCreationRequests = new Map();
+// The server may announce a thread before or after replying to its creator.
+const earlyEmptyThreadStarts = new Map();
+const unmaterializedThreadStarts = new Map();
 const pendingThreadReadRequests = new Map();
 const runtimeThreadMetadata = new Map();
 const lastUsageAttributionByThread = new Map();
@@ -1156,6 +1159,7 @@ function handleCodexLine(line) {
     return;
   }
   const outputMessage = queueResult.message || message;
+  let creationRequest;
 
   if (message.method === "thread/started") {
     rememberRuntimeThreadMetadata(readRuntimeThreadMetadata(message.params));
@@ -1164,7 +1168,7 @@ function handleCodexLine(line) {
     if (!message.error) {
       rememberRuntimeThreadMetadata(readRuntimeThreadMetadata(message.result));
     }
-    rememberThreadCreationResponse(message);
+    creationRequest = rememberThreadCreationResponse(message);
     rememberThreadReadResponse(message);
   }
 
@@ -1245,6 +1249,7 @@ function handleCodexLine(line) {
       submittedTurnStartGenerations.delete(key);
       if (!message.error) {
         const turnId = readTurnId(message.result);
+        if (turnId) publishMaterializedThread(submittedThreadId);
         if (turnId && availabilityIdentity) turnAvailability.set(turnId, availabilityIdentity);
         if (turnId) {
           if (!terminalTurnIds.has(turnId)) {
@@ -1275,6 +1280,7 @@ function handleCodexLine(line) {
   }
 
   if (message.method === "turn/started") {
+    publishMaterializedThread(readThreadId(message.params));
     const turnId = readTurnId(message.params);
     if (turnId && !terminalTurnIds.has(turnId)) {
       if (!activeTurns.has(turnId) && anonymousActiveTurnCount > 0) {
@@ -1363,6 +1369,7 @@ function handleCodexLine(line) {
 
   const queuedMessages = sessionQueue.handleNotification(message);
   writeOfficialLine(queueResult.message ? JSON.stringify(outputMessage) : line);
+  if (creationRequest) resolveThreadStartAudience(creationRequest, message.result);
   for (const queuedMessage of [...queueResult.childMessages, ...queuedMessages]) {
     handleOfficialLine(JSON.stringify(queuedMessage));
   }
@@ -3044,10 +3051,91 @@ function writeOfficialLine(line) {
     }
   }
 
+  if (message?.method === "thread/started" && routeEmptyThreadStart(message)) return;
+  if (message?.method === "thread/closed" || message?.method === "thread/archived") {
+    const threadId = readThreadId(message.params);
+    unmaterializedThreadStarts.delete(threadId);
+    earlyEmptyThreadStarts.delete(threadId);
+  }
   process.stdout.write(`${line}\n`);
   if (message?.method && !Object.prototype.hasOwnProperty.call(message, "id")) {
     broadcastAttachedNotification(message);
   }
+}
+
+function isEmptyUserThread(thread) {
+  return (
+    typeof thread?.id === "string" &&
+    thread.preview === "" &&
+    !thread.name &&
+    !thread.turns?.length &&
+    !thread.ephemeral &&
+    !thread.parentThreadId &&
+    !thread.forkedFromId &&
+    (!thread.threadSource || thread.threadSource === "user") &&
+    !isSubagentThreadSource(thread.source)
+  );
+}
+
+function rememberThreadAnnouncement(map, id, value) {
+  map.set(id, value);
+  if (map.size > MAX_RUNTIME_THREAD_METADATA) map.delete(map.keys().next().value);
+}
+
+function sendThreadAnnouncement(client, message) {
+  if (client === null) {
+    process.stdout.write(`${JSON.stringify(message)}\n`);
+  } else {
+    writeSocketMessage(client, message);
+  }
+}
+
+// The requesting extension recognizes its own prewarm. Other windows do not
+// know that ID until there is a real turn they can resume.
+function routeEmptyThreadStart(message) {
+  const thread = readThread(message.params);
+  if (!isEmptyUserThread(thread)) return false;
+  const start = unmaterializedThreadStarts.get(thread.id);
+  if (start) {
+    if (!start.notification) sendThreadAnnouncement(start.client, message);
+    start.notification = message;
+    return true;
+  }
+  if (!pendingThreadCreationRequests.size) return false;
+  rememberThreadAnnouncement(earlyEmptyThreadStarts, thread.id, message);
+  return true;
+}
+
+function resolveThreadStartAudience(request, result) {
+  const thread = readThread(result);
+  const early = earlyEmptyThreadStarts.get(thread?.id);
+  earlyEmptyThreadStarts.delete(thread?.id);
+  if (request.method === "thread/start" && !request.ephemeral && !request.subagent && isEmptyUserThread(thread)) {
+    rememberThreadAnnouncement(unmaterializedThreadStarts, thread.id, { client: request.client, notification: early });
+    if (early) sendThreadAnnouncement(request.client, early);
+  } else if (early) {
+    forwardThreadAnnouncement(early);
+  }
+  // Unsolicited starts can interleave with client requests. Once every reply
+  // is accounted for, release unrelated events through their usual route.
+  if (!pendingThreadCreationRequests.size) {
+    for (const message of earlyEmptyThreadStarts.values()) forwardThreadAnnouncement(message);
+    earlyEmptyThreadStarts.clear();
+  }
+}
+
+function forwardThreadAnnouncement(message, except) {
+  if (except !== null) sendThreadAnnouncement(null, message);
+  for (const client of clientSockets) {
+    if (client !== except) sendThreadAnnouncement(client, message);
+  }
+}
+
+function publishMaterializedThread(threadId) {
+  const start = unmaterializedThreadStarts.get(threadId);
+  if (!start) return;
+  unmaterializedThreadStarts.delete(threadId);
+  if (start.notification) forwardThreadAnnouncement(start.notification, start.client);
 }
 
 function selectClientForServerRequest(message) {
@@ -3438,6 +3526,8 @@ function rememberPendingThreadCreation(message) {
   const params = isPlainObject(message.params) ? message.params : {};
   pendingThreadCreationRequests.delete(key);
   pendingThreadCreationRequests.set(key, {
+    method: message.method,
+    client: attachedRequestRoutes.get(key)?.socket ?? null,
     ephemeral: params.ephemeral === true,
     parentThreadId: readThreadId(params),
     subagent:
@@ -3479,12 +3569,12 @@ function rememberThreadCreationResponse(message) {
   }
   pendingThreadCreationRequests.delete(key);
   if (message.error) {
-    return;
+    return pending;
   }
   const thread = readThread(message.result);
   const threadId = readBoundedRuntimeString(thread?.id) || readThreadIdFromResult(message.result);
   if (!threadId) {
-    return;
+    return pending;
   }
   rememberRuntimeThreadMetadata(thread || { id: threadId }, {
     threadId,
@@ -3492,6 +3582,7 @@ function rememberThreadCreationResponse(message) {
     parentThreadId: pending.parentThreadId,
     subagent: pending.subagent
   });
+  return pending;
 }
 
 function rememberThreadReadResponse(message) {
