@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-codex-accounts-0-1-21-l14-relay-desktop",
+      "id": "ann-2026-12-codex-accounts-0-1-21-l15-gpt-6-3-max",
       "type": "feature",
       "priority": 700,
-      "releaseVersion": "0.1.21-l14",
-      "title": "Automatic Relay connections",
-      "summary": "Manager can choose a working Relay route on Windows and macOS.",
-      "content": "Manager tries a direct connection, its configured proxy, and the VS Code system proxy. It reuses a working route and can switch routes after a network failure when reading sharing status.",
+      "releaseVersion": "0.1.21-l15",
+      "title": "GPT-6.3 Astra and Max reasoning",
+      "summary": "Usage estimates now include GPT-6.3 Astra, and supported Codex threads can use Max reasoning.",
+      "content": "Manager estimates GPT-6.3 Astra input, cached-input, and output usage with the official standard API rates. The seamless runtime also applies Max reasoning after confirming that the selected model supports it.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": true,
       "pinned": true,
-      "createdAt": "2026-12-07T16:03:11Z",
+      "createdAt": "2026-12-12T00:00:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "Relay 自动连接",
-          "summary": "Manager 可在 Windows 和 macOS 上自动选择可用的 Relay 路径。",
-          "content": "Manager 依次尝试直连、配置的代理和 VS Code 系统代理。成功后沿用可用路径，读取共享状态时遇到网络故障会尝试切换。"
+          "title": "GPT-6.3 Astra 与 Max 推理",
+          "summary": "用量估算已支持 GPT-6.3 Astra，兼容模型可使用 Max 推理档位。",
+          "content": "Manager 按官方标准 API 费率估算 GPT-6.3 Astra 的输入、缓存输入和输出用量；无感运行时会先确认模型支持 Max，再为对应线程应用 Max 推理。"
         }
       }
     }

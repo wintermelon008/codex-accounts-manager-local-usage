@@ -90,6 +90,8 @@ const LEGACY_GATEWAY_PROVIDER_CONFIG =
   "requires_openai_auth=true, supports_websockets=false }";
 const GATEWAY_ADAPTER_ENV_KEY = "CODEX_ACCOUNTS_GATEWAY_ADAPTER_TOKEN";
 const MAX_GATEWAY_API_KEY_LENGTH = 4_096;
+const MAX_REASONING_MODEL_ENTRIES = 256;
+const MAX_REASONING_THREAD_MODELS = 4_096;
 // The adapter starts before the VS Code extension host reconnects and passes
 // the SecretStorage key over its local control socket. Hold a valid early
 // request briefly instead of making the automatic thread resume fail first.
@@ -107,6 +109,7 @@ const runtimeConfig = process.env.CODEX_ACCOUNTS_REAL_CLI ? {} : readRuntimeConf
 const realCliPath = process.env.CODEX_ACCOUNTS_REAL_CLI || runtimeConfig.realCliPath;
 const forceHttpTransport = runtimeConfig.forceHttpTransport !== false;
 let forceFastMode = runtimeConfig.forceFastMode === true;
+let forceReasoningEffort = normalizeForcedReasoningEffort(runtimeConfig.forceReasoningEffort);
 const usageAttributionDirectory = resolveUsageAttributionDirectory(runtimeConfig);
 // The fake CLI hook is used by isolated tests; it must not contend with a
 // developer's live Codex runtime on the same machine.
@@ -203,6 +206,9 @@ const earlyEmptyThreadStarts = new Map();
 const unmaterializedThreadStarts = new Map();
 const pendingThreadReadRequests = new Map();
 const runtimeThreadMetadata = new Map();
+const reasoningModelEfforts = new Map();
+const reasoningThreadModels = new Map();
+let configuredDefaultModel;
 const lastUsageAttributionByThread = new Map();
 const runtimeTurnActivities = new Map();
 const runtimeThreadTokenTotals = new Map();
@@ -957,6 +963,12 @@ function handleOfficialLine(line) {
     line = JSON.stringify(message);
   }
 
+  const reasoningEffortMessage = applyForcedReasoningEffortToRequest(message);
+  if (reasoningEffortMessage !== message) {
+    message = reasoningEffortMessage;
+    line = JSON.stringify(message);
+  }
+
   const fastModeMessage = applyFastModeToRequest(message);
   if (fastModeMessage !== message) {
     message = fastModeMessage;
@@ -1050,6 +1062,145 @@ function rejectShutdownRequest(message) {
       })
     );
   }
+}
+
+function applyForcedReasoningEffortToRequest(message) {
+  if (
+    !forceReasoningEffort ||
+    !["thread/start", "thread/resume", "thread/fork", "thread/settings/update", "turn/start", "turn/settings/update"].includes(
+      message.method
+    ) ||
+    !isPlainObject(message.params)
+  ) {
+    return message;
+  }
+
+  const params = message.params;
+  const threadId = readThreadId(params);
+  const requestedModel = readReasoningModel(params);
+  if (threadId && requestedModel) {
+    rememberReasoningThreadModel(threadId, requestedModel);
+  }
+
+  const model = requestedModel || (threadId && reasoningThreadModels.get(threadId)) || configuredDefaultModel;
+  if (!model || !reasoningModelEfforts.get(model)?.has(forceReasoningEffort)) {
+    return message;
+  }
+
+  const nextParams = { ...params };
+  if (message.method === "thread/start" || message.method === "thread/fork") {
+    if (isPlainObject(params.config)) {
+      nextParams.config = { ...params.config, model_reasoning_effort: forceReasoningEffort };
+    }
+  } else {
+    nextParams.effort = forceReasoningEffort;
+  }
+  if (Object.prototype.hasOwnProperty.call(params, "reasoningEffort")) {
+    nextParams.reasoningEffort = forceReasoningEffort;
+  }
+  if (Object.prototype.hasOwnProperty.call(params, "reasoning_effort")) {
+    nextParams.reasoning_effort = forceReasoningEffort;
+  }
+
+  return { ...message, params: nextParams };
+}
+
+function rememberReasoningConfiguration(message) {
+  if (message.method === "model/list" && isPlainObject(message.params)) {
+    rememberReasoningModelCatalog(message.result?.data);
+  }
+
+  if (!message.method && !message.error && isPlainObject(message.result)) {
+    if (isPlainObject(message.result.config)) {
+      const model = readReasoningModel(message.result.config);
+      if (model) {
+        configuredDefaultModel = model;
+      }
+    }
+    rememberReasoningModelCatalog(message.result.data);
+  }
+
+  const threadId = readThreadId(message.params);
+  const model = readReasoningModel(message.params);
+  if (threadId && model) {
+    rememberReasoningThreadModel(threadId, model);
+  }
+  if (message.method === "thread/started") {
+    const thread = readThread(message.params);
+    const startedThreadId = readBoundedRuntimeString(thread?.id) || threadId;
+    const startedModel = readReasoningModel(thread);
+    if (startedThreadId && startedModel) {
+      rememberReasoningThreadModel(startedThreadId, startedModel);
+    }
+  }
+}
+
+function rememberReasoningModelCatalog(models) {
+  if (!Array.isArray(models)) {
+    return;
+  }
+  for (const modelInfo of models) {
+    const model = readReasoningModel(modelInfo);
+    if (!model || !isPlainObject(modelInfo)) {
+      continue;
+    }
+    const efforts = readReasoningEfforts(modelInfo);
+    if (efforts.size === 0) {
+      continue;
+    }
+    reasoningModelEfforts.delete(model);
+    reasoningModelEfforts.set(model, efforts);
+    if (modelInfo.isDefault === true) {
+      configuredDefaultModel = model;
+    }
+  }
+  while (reasoningModelEfforts.size > MAX_REASONING_MODEL_ENTRIES) {
+    const oldestModel = reasoningModelEfforts.keys().next().value;
+    if (oldestModel === undefined) {
+      break;
+    }
+    reasoningModelEfforts.delete(oldestModel);
+  }
+}
+
+function rememberReasoningThreadModel(threadId, model) {
+  if (!threadId || !model) {
+    return;
+  }
+  reasoningThreadModels.delete(threadId);
+  reasoningThreadModels.set(threadId, model);
+  while (reasoningThreadModels.size > MAX_REASONING_THREAD_MODELS) {
+    const oldestThreadId = reasoningThreadModels.keys().next().value;
+    if (oldestThreadId === undefined) {
+      break;
+    }
+    reasoningThreadModels.delete(oldestThreadId);
+  }
+}
+
+function readReasoningModel(value) {
+  if (!isPlainObject(value)) {
+    return undefined;
+  }
+  return readBoundedRuntimeString(value.model) || readBoundedRuntimeString(value.modelSlug);
+}
+
+function readReasoningEfforts(value) {
+  const entries = value?.supportedReasoningEfforts || value?.supported_reasoning_efforts;
+  if (!Array.isArray(entries)) {
+    return new Set();
+  }
+  return new Set(
+    entries
+      .map((entry) =>
+        typeof entry === "string"
+          ? entry
+          : isPlainObject(entry)
+            ? entry.reasoningEffort || entry.reasoning_effort
+            : undefined
+      )
+      .filter((effort) => typeof effort === "string" && effort.length > 0)
+  );
 }
 
 function applyFastModeToRequest(message) {
@@ -1160,6 +1311,8 @@ function handleCodexLine(line) {
   }
   const outputMessage = queueResult.message || message;
   let creationRequest;
+
+  rememberReasoningConfiguration(message);
 
   if (message.method === "thread/started") {
     rememberRuntimeThreadMetadata(readRuntimeThreadMetadata(message.params));
@@ -6518,6 +6671,10 @@ function readRuntimeConfig() {
   } catch (error) {
     failStartup(`Unable to read hot-switch runtime configuration: ${safeErrorMessage(error)}`);
   }
+}
+
+function normalizeForcedReasoningEffort(value) {
+  return value === "max" ? value : undefined;
 }
 
 function resolveUsageAttributionDirectory(config) {

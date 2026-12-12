@@ -67,6 +67,10 @@ const API_RATE_CARDS: Array<{ matches: (model: string) => boolean; rates: ApiRat
     rates: { inputPerMillionUsd: 0, cachedInputPerMillionUsd: 0, outputPerMillionUsd: 0 }
   },
   {
+    matches: (model) => model === "gpt-6.3-astra" || model.startsWith("gpt-6.3-astra-"),
+    rates: { inputPerMillionUsd: 8, cachedInputPerMillionUsd: 0.4, outputPerMillionUsd: 40 }
+  },
+  {
     matches: (model) => model === "gpt-6.2-astra" || model.startsWith("gpt-6.2-astra-"),
     rates: { inputPerMillionUsd: 8, cachedInputPerMillionUsd: 0.4, outputPerMillionUsd: 40 }
   },

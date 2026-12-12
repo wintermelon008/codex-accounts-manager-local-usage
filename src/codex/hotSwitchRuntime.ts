@@ -796,6 +796,10 @@ export class CodexHotSwitchRuntime implements vscode.Disposable {
           realCliPath,
           forceHttpTransport: true,
           forceFastMode: isForceFastModeEnabled(),
+          // The official IDE picker currently hides Max for this account
+          // surface. The shim applies this only after model/list confirms that
+          // the selected model advertises Max.
+          forceReasoningEffort: "max",
           runtimeOwnerPath,
           usageAttributionDirectory,
           gateway

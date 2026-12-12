@@ -54,6 +54,11 @@ function handleLine(line) {
       accountId: message.params && message.params.chatgptAccountId,
       runtimeAccountId: currentAccountId,
       threadId: message.params && message.params.threadId,
+      model: message.params && message.params.model,
+      effort: message.params && message.params.effort,
+      reasoningEffort: message.params && message.params.reasoningEffort,
+      reasoning_effort: message.params && message.params.reasoning_effort,
+      config: message.params && message.params.config,
       serviceTier: message.params && message.params.serviceTier,
       modelProviders: message.params && message.params.modelProviders,
       goalStatus: message.params && message.params.status,
@@ -635,17 +640,24 @@ function handleLine(line) {
 
 function replyWithModelList(id, delayed) {
   const reply = () => {
+    const maxReasoning = process.env.FAKE_CODEX_MAX_REASONING === "true";
     respond(id, {
       data: [
         {
-          id: "gpt-5.6-terra",
-          model: "gpt-5.6-terra",
-          displayName: "GPT-5.6-Terra",
+          id: maxReasoning ? "gpt-5.6-luna" : "gpt-5.6-terra",
+          model: maxReasoning ? "gpt-5.6-luna" : "gpt-5.6-terra",
+          displayName: maxReasoning ? "GPT-5.6-Luna" : "GPT-5.6-Terra",
           description: "Fake Codex model.",
           hidden: false,
           isDefault: true,
           defaultReasoningEffort: "medium",
-          supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Default" }]
+          supportedReasoningEfforts: maxReasoning
+            ? [
+                { reasoningEffort: "medium", description: "Default" },
+                { reasoningEffort: "xhigh", description: "Extra high" },
+                { reasoningEffort: "max", description: "Maximum" }
+              ]
+            : [{ reasoningEffort: "medium", description: "Default" }]
         }
       ],
       nextCursor: null

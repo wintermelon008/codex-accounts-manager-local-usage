@@ -9,6 +9,7 @@ import type { LocalUsageSnapshots } from "../src/services/localUsageAnalytics";
 const temporaryRoots: string[] = [];
 
 afterEach(async () => {
+  vi.clearAllTimers();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   await Promise.all(temporaryRoots.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
@@ -23,7 +24,7 @@ function readModel(calculatedAt: number): LocalUsageSnapshots {
 
 describe("daemon daily usage", () => {
   it("runs at midnight Beijing time once and uses the existing cache after restart", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const dueAt = Date.parse("2026-12-02T16:05:00.000Z");
     vi.setSystemTime(dueAt - 1_000);
     expect(mostRecentUsageRefreshTime(Date.now())).toBe(dueAt - 86_400_000);
@@ -51,7 +52,7 @@ describe("daemon daily usage", () => {
   });
 
   it("retries one missed scan instead of replaying all missed days", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(Date.parse("2026-12-03T08:00:00.000Z"));
     let calculatedAt = Date.parse("2026-11-29T16:05:00.000Z");
     const refreshNow = vi

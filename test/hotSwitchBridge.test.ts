@@ -437,6 +437,7 @@ describe("CodexHotSwitchBridge", () => {
     await messages.next((message) => message.method === "turn/completed");
     await messages.next((message) => message.id === "activity-thread-token-usage-complete");
 
+    await waitFor(() => accountConcurrencyTracker.get("local-a")?.current === 0);
     expect(accountConcurrencyTracker.get("local-a")).toMatchObject({
       current: 0,
       max: 1,
@@ -1019,6 +1020,88 @@ describe("CodexHotSwitchBridge", () => {
     await messages.next((message) => message.id === "fast-complete");
     await expect(bridge.configureFastMode(false)).resolves.toEqual({ enabled: false });
     await expect(bridge.getStatus()).resolves.toMatchObject({ forceFastMode: false });
+  }, 15_000);
+
+  it("forces Max for models that advertise it at every turn boundary", async () => {
+    const root = path.resolve(__dirname, "..");
+    const runtimeDirectory = await mkdtemp(path.join(os.tmpdir(), "codex-accounts-max-reasoning-"));
+    const shimPath = path.join(runtimeDirectory, "codex-app-server-shim.cjs");
+    const ownerPath = path.join(runtimeDirectory, "runtime-owner.lease");
+    try {
+      await copyRuntimeShim(root, shimPath);
+      await writeFile(
+        path.join(runtimeDirectory, "codex-app-server-shim.json"),
+        JSON.stringify({
+          realCliPath: path.join(root, "test", "fixtures", "fake-codex-app-server.cjs"),
+          forceHttpTransport: true,
+          forceReasoningEffort: "max",
+          runtimeOwnerPath: ownerPath
+        }),
+        "utf8"
+      );
+
+      shim = spawnShim(shimPath, ["app-server"], {
+        cwd: root,
+        env: {
+          ...process.env,
+          CODEX_HOME: path.join(runtimeDirectory, "codex-home"),
+          FAKE_CODEX_MAX_REASONING: "true"
+        },
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      const messages = createMessageCollector(shim.stdout);
+      shim.stdin.write(`${JSON.stringify({ id: "max-initialize", method: "initialize", params: {} })}\n`);
+      await messages.next((message) => message.id === "max-initialize");
+      shim.stdin.write(`${JSON.stringify({ id: "max-model-list", method: "model/list", params: {} })}\n`);
+      await messages.next((message) => message.id === "max-model-list");
+
+      shim.stdin.write(
+        `${JSON.stringify({
+          id: "max-thread-start",
+          method: "thread/start",
+          params: {
+            threadId: "max-thread",
+            model: "gpt-5.6-luna",
+            config: { model_reasoning_effort: "xhigh" }
+          }
+        })}\n`
+      );
+      await expect(
+        messages.next((message) => message.method === "test/received" && message.params?.id === "max-thread-start")
+      ).resolves.toMatchObject({
+        params: {
+          method: "thread/start",
+          model: "gpt-5.6-luna",
+          config: { model_reasoning_effort: "max" }
+        }
+      });
+
+      shim.stdin.write(
+        `${JSON.stringify({
+          id: "max-settings-update",
+          method: "thread/settings/update",
+          params: { threadId: "max-thread", effort: "xhigh" }
+        })}\n`
+      );
+      await expect(
+        messages.next((message) => message.method === "test/received" && message.params?.id === "max-settings-update")
+      ).resolves.toMatchObject({ params: { method: "thread/settings/update", effort: "max" } });
+
+      shim.stdin.write(
+        `${JSON.stringify({
+          id: "max-turn-start",
+          method: "turn/start",
+          params: { threadId: "max-thread", input: [], effort: "xhigh" }
+        })}\n`
+      );
+      await expect(
+        messages.next((message) => message.method === "test/received" && message.params?.id === "max-turn-start")
+      ).resolves.toMatchObject({ params: { method: "turn/start", effort: "max" } });
+      shim.stdin.write(`${JSON.stringify({ id: "max-complete", method: "test/complete", params: {} })}\n`);
+      await messages.next((message) => message.id === "max-complete");
+    } finally {
+      await rm(runtimeDirectory, { recursive: true, force: true });
+    }
   }, 15_000);
 
   it("waits for the app-server identity to settle after login before committing a switch", async () => {

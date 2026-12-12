@@ -66,8 +66,7 @@ export class DaemonSharingClient implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
-    clearInterval(this.healthTimer);
-    this.healthTimer = undefined;
+    this.stopHealthCheck();
     this.watcher?.close();
     this.configSubscription?.dispose();
   }
@@ -105,6 +104,8 @@ export class DaemonSharingClient implements vscode.Disposable {
     await this.context.globalState.update(SHARING_ENABLED_KEY, enabled);
     if (enabled) {
       this.start();
+    } else {
+      this.stopHealthCheck();
     }
   }
 
@@ -264,6 +265,11 @@ export class DaemonSharingClient implements vscode.Disposable {
       readSharingPreferences()
     );
     this.setView(view);
+  }
+
+  private stopHealthCheck(): void {
+    clearInterval(this.healthTimer);
+    this.healthTimer = undefined;
   }
 
   private async call<T = void>(action: DaemonSharingAction, ...args: unknown[]): Promise<T> {

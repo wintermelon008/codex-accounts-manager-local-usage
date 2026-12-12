@@ -167,6 +167,25 @@ describe("estimateStandardApiCost", () => {
     expect(price.unpricedTokens).toBe(0);
   });
 
+  it.each([
+    "gpt-6.3-astra",
+    "gpt-6.3-astra-2026-12-11",
+    "gpt-6.3-astra-healthcare"
+  ])("prices %s at the official GPT-6.3 Astra rates", (model) => {
+    const price = estimateStandardApiCost([
+      modelUsage(model, {
+        inputTokens: 1_000_000,
+        cachedInputTokens: 500_000,
+        outputTokens: 1_000_000,
+        totalTokens: 2_000_000
+      })
+    ]);
+
+    expect(price.amountUsd).toBeCloseTo(44.2, 8);
+    expect(price.pricedTokens).toBe(2_000_000);
+    expect(price.unpricedTokens).toBe(0);
+  });
+
   it("charges GPT-6.1 Sol with its lower cached-input rate", () => {
     const price = estimateStandardApiCost([
       modelUsage("gpt-6.1-sol", {
@@ -245,6 +264,7 @@ describe("estimateStandardApiCost", () => {
 
   it("covers every standard token-only model listed on the pricing page", () => {
     const models = [
+      "gpt-6.3-astra",
       "gpt-6-astra",
       "gpt-6.1-terra",
       "gpt-5.6-sol",

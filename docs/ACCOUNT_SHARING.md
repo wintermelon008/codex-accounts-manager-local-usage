@@ -134,22 +134,22 @@ macOS 安装 Tailscale 客户端并登录后，可以在终端运行 `curl --max
 
 ### 2. 安装最新核心 Manager
 
-Windows 和 macOS 可以安装同一份通用 VSIX。以下命令用 `0.1.21-l14` 文件名举例，安装时使用你下载的版本：
+Windows 和 macOS 可以安装同一份通用 VSIX。以下命令用 `0.1.21-l15` 文件名举例，安装时使用你下载的版本：
 
 ```text
-codex-account-manager-0.1.21-l14.vsix
+codex-account-manager-0.1.21-l15.vsix
 ```
 
 macOS 和 Ubuntu：
 
 ```bash
-code --install-extension ./codex-account-manager-0.1.21-l14.vsix --force
+code --install-extension ./codex-account-manager-0.1.21-l15.vsix --force
 ```
 
 Windows PowerShell：
 
 ```powershell
-code --install-extension .\codex-account-manager-0.1.21-l14.vsix --force
+code --install-extension .\codex-account-manager-0.1.21-l15.vsix --force
 ```
 
 也可以在 VS Code 中执行 **Extensions: Install from VSIX…**。安装后必须 reload；如果使用 Remote-SSH，VSIX 必须安装在真正运行 Manager、Codex `auth.json` 和扩展状态的远端扩展宿主，而不是只安装在本地窗口。

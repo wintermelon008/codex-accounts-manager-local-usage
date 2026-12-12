@@ -7,8 +7,13 @@ import type { ManagerControlClient } from "../src/integrations/managerControlCli
 import type { DaemonSharingView } from "../src/sharing/daemonSharingProtocol";
 
 const directories: string[] = [];
+const clients: DaemonSharingClient[] = [];
 
 afterEach(async () => {
+  for (const client of clients.splice(0)) {
+    client.dispose();
+  }
+  vi.clearAllTimers();
   vi.useRealTimers();
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
@@ -29,7 +34,6 @@ function sharingView(displayName: string): DaemonSharingView {
 
 describe("DaemonSharingClient health recovery", () => {
   it("marks a stopped daemon unavailable and reloads the view when it returns", async () => {
-    vi.useFakeTimers();
     const directory = await mkdtemp(path.join(os.tmpdir(), "manager-daemon-client-"));
     directories.push(directory);
     let status: { ready: boolean; sharing: boolean; build: string; dailyUsage: { nextAt: number } } | undefined = {
@@ -56,6 +60,7 @@ describe("DaemonSharingClient health recovery", () => {
       vi.fn(async () => true),
       directory
     );
+    clients.push(client);
 
     await client.initialize();
     client.start();
