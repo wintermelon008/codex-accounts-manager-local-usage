@@ -640,13 +640,14 @@ function handleLine(line) {
 
 function replyWithModelList(id, delayed) {
   const reply = () => {
-    const maxReasoning = process.env.FAKE_CODEX_MAX_REASONING === "true";
+    const lunaModel = process.env.FAKE_CODEX_MAX_REASONING === "true";
+    const maxReasoning = lunaModel || process.env.FAKE_CODEX_MAX_REASONING === "terra-max";
     respond(id, {
       data: [
         {
-          id: maxReasoning ? "gpt-5.6-luna" : "gpt-5.6-terra",
-          model: maxReasoning ? "gpt-5.6-luna" : "gpt-5.6-terra",
-          displayName: maxReasoning ? "GPT-5.6-Luna" : "GPT-5.6-Terra",
+          id: lunaModel ? "gpt-5.6-luna" : "gpt-5.6-terra",
+          model: lunaModel ? "gpt-5.6-luna" : "gpt-5.6-terra",
+          displayName: lunaModel ? "GPT-5.6-Luna" : "GPT-5.6-Terra",
           description: "Fake Codex model.",
           hidden: false,
           isDefault: true,

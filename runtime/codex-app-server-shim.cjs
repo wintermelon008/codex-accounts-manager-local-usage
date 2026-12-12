@@ -1083,7 +1083,7 @@ function applyForcedReasoningEffortToRequest(message) {
   }
 
   const model = requestedModel || (threadId && reasoningThreadModels.get(threadId)) || configuredDefaultModel;
-  if (!model || !reasoningModelEfforts.get(model)?.has(forceReasoningEffort)) {
+  if (!model || !isLunaReasoningModel(model) || !reasoningModelEfforts.get(model)?.has(forceReasoningEffort)) {
     return message;
   }
 
@@ -1103,6 +1103,10 @@ function applyForcedReasoningEffortToRequest(message) {
   }
 
   return { ...message, params: nextParams };
+}
+
+function isLunaReasoningModel(model) {
+  return /^gpt-[^-]+(?:\.[^-]+)?-luna(?:-|$)/u.test(model.trim().toLowerCase());
 }
 
 function rememberReasoningConfiguration(message) {

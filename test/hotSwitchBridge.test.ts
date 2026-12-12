@@ -1104,6 +1104,69 @@ describe("CodexHotSwitchBridge", () => {
     }
   }, 15_000);
 
+  it("does not force Max for non-Luna models even when they advertise it", async () => {
+    const root = path.resolve(__dirname, "..");
+    const runtimeDirectory = await mkdtemp(path.join(os.tmpdir(), "codex-accounts-non-luna-reasoning-"));
+    const shimPath = path.join(runtimeDirectory, "codex-app-server-shim.cjs");
+    const ownerPath = path.join(runtimeDirectory, "runtime-owner.lease");
+    try {
+      await copyRuntimeShim(root, shimPath);
+      await writeFile(
+        path.join(runtimeDirectory, "codex-app-server-shim.json"),
+        JSON.stringify({
+          realCliPath: path.join(root, "test", "fixtures", "fake-codex-app-server.cjs"),
+          forceHttpTransport: true,
+          forceReasoningEffort: "max",
+          runtimeOwnerPath: ownerPath
+        }),
+        "utf8"
+      );
+
+      shim = spawnShim(shimPath, ["app-server"], {
+        cwd: root,
+        env: {
+          ...process.env,
+          CODEX_HOME: path.join(runtimeDirectory, "codex-home"),
+          FAKE_CODEX_MAX_REASONING: "terra-max"
+        },
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      const messages = createMessageCollector(shim.stdout);
+      shim.stdin.write(`${JSON.stringify({ id: "non-luna-initialize", method: "initialize", params: {} })}\n`);
+      await messages.next((message) => message.id === "non-luna-initialize");
+      shim.stdin.write(`${JSON.stringify({ id: "non-luna-model-list", method: "model/list", params: {} })}\n`);
+      await messages.next((message) => message.id === "non-luna-model-list");
+
+      shim.stdin.write(
+        `${JSON.stringify({
+          id: "non-luna-thread-start",
+          method: "thread/start",
+          params: { threadId: "non-luna-thread", model: "gpt-5.6-terra", config: { model_reasoning_effort: "xhigh" } }
+        })}\n`
+      );
+      await expect(
+        messages.next((message) => message.method === "test/received" && message.params?.id === "non-luna-thread-start")
+      ).resolves.toMatchObject({
+        params: { method: "thread/start", model: "gpt-5.6-terra", config: { model_reasoning_effort: "xhigh" } }
+      });
+
+      shim.stdin.write(
+        `${JSON.stringify({
+          id: "non-luna-turn-start",
+          method: "turn/start",
+          params: { threadId: "non-luna-thread", input: [], effort: "xhigh" }
+        })}\n`
+      );
+      await expect(
+        messages.next((message) => message.method === "test/received" && message.params?.id === "non-luna-turn-start")
+      ).resolves.toMatchObject({ params: { method: "turn/start", effort: "xhigh" } });
+      shim.stdin.write(`${JSON.stringify({ id: "non-luna-complete", method: "test/complete", params: {} })}\n`);
+      await messages.next((message) => message.id === "non-luna-complete");
+    } finally {
+      await rm(runtimeDirectory, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it("waits for the app-server identity to settle after login before committing a switch", async () => {
     const root = path.resolve(__dirname, "..");
     const shimPath = path.join(root, "runtime", "codex-app-server-shim.cjs");
