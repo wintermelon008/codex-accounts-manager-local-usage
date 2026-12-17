@@ -1,3 +1,4 @@
+import { activeFollowerHome, isFollower, personalIdeHome } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -482,6 +483,7 @@ export class CodexHotSwitchRuntime implements vscode.Disposable {
     }
     const bridge = this.bridge;
     const account = await this.repo.getAccount(accountId);
+    if (isFollower(account)) throw new Error("Follower profiles require a window reload");
     if (account && isSub2ApiAccount(account)) {
       if (!this.getGatewayRuntimeState()) {
         throw new Error("The Gateway runtime is not configured");
@@ -800,6 +802,7 @@ export class CodexHotSwitchRuntime implements vscode.Disposable {
           // surface. The shim applies this only after model/list confirms that
           // the selected model advertises Max.
           forceReasoningEffort: "max",
+          codexHome: getCodexHome(),
           runtimeOwnerPath,
           usageAttributionDirectory,
           gateway
@@ -1335,7 +1338,8 @@ export function resolveRuntimeAccessTokenIdentity(
 }
 
 export function isHotSwitchEnabled(): boolean {
-  return getCodexAccountsConfiguration().get<boolean>(HOT_SWITCH_ENABLED, false);
+  if (process.platform === "win32" && personalIdeHome()) return false;
+  return !activeFollowerHome() && getCodexAccountsConfiguration().get<boolean>(HOT_SWITCH_ENABLED, false);
 }
 
 export function getHotSwitchGraceSeconds(): number {
@@ -1456,20 +1460,21 @@ function isOpenAiCodexExtensionActive(): boolean {
   return vscode.extensions.getExtension(OPENAI_EXTENSION_ID)?.isActive === true;
 }
 
-async function resolveOpenAiCodexCliPath(): Promise<string> {
+export async function resolveOpenAiCodexCliPath(): Promise<string> {
   const extension = vscode.extensions.getExtension(OPENAI_EXTENSION_ID);
   if (!extension) {
     throw new Error("The official OpenAI Codex extension is not installed");
   }
 
   const platform = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
+  if (process.platform === "win32" && process.arch !== "x64") throw new Error("Windows 仅支持 x64 版 VS Code。");
   const architecture = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : undefined;
   if (!architecture) {
     throw new Error(`Unsupported Codex architecture: ${process.arch}`);
   }
   const executableName = process.platform === "win32" ? "codex.exe" : "codex";
   const cliPath = path.join(extension.extensionPath, "bin", `${platform}-${architecture}`, executableName);
-  await fs.access(cliPath);
+  await fs.lstat(cliPath);
   return cliPath;
 }
 

@@ -1,3 +1,4 @@
+import { activeFollowerHome, isFollower } from "../../codex/followerHome";
 import * as path from "path";
 import * as vscode from "vscode";
 import { loginWithOAuth } from "../../auth";
@@ -209,7 +210,7 @@ export class AccountsCommandService {
 
     const virtualAccount = isSub2ApiAccount(account);
     const gatewayRouteActive = this.hotSwitchRuntime.isGatewayActive();
-    if (account.providerActive || (account.isActive && !gatewayRouteActive)) {
+    if ((account.providerActive || (account.isActive && !gatewayRouteActive)) && isFollower(account) === Boolean(activeFollowerHome())) {
       void vscode.window.showInformationMessage(copy.alreadyActive(formatAccountToastLabel(account)));
       return;
     }
@@ -225,6 +226,7 @@ export class AccountsCommandService {
       )?.id;
     }
 
+    const changingProfile = isFollower(account) || Boolean(activeFollowerHome());
     const runtimeOutcome = await this.withProgress<RuntimeAccountSwitchOutcome>(
       copy.progressSwitch(account.email),
       async () => {
@@ -291,6 +293,10 @@ export class AccountsCommandService {
       return;
     }
 
+    if (changingProfile) {
+      this.view.refresh();
+      return;
+    }
     await handleCodexAppRestartPreference({ allowManualPrompt: true });
     this.view.refresh();
     await promptWindowReloadForAccount(account);
@@ -447,7 +453,7 @@ export class AccountsCommandService {
   }
 
   async openCodexHome(): Promise<void> {
-    const codexHome = getCodexHome();
+    const codexHome = activeFollowerHome() ?? getCodexHome();
     await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(path.join(codexHome, "auth.json")));
   }
 

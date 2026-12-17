@@ -1,5 +1,6 @@
+import { registerFollowerRouter } from "../src/codex/followerHome";
 import { once } from "node:events";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -40,6 +41,7 @@ const directories: string[] = [];
 const devices: { service: DeviceSharingService; repo: AccountsRepository }[] = [];
 
 afterEach(async () => {
+  registerFollowerRouter(undefined);
   for (const { service, repo } of devices.splice(0)) {
     await service.dispose();
     repo.dispose();
@@ -433,11 +435,16 @@ it.each(["primary", "follower"] as const)("clears the follower Codex login when 
     await primary.repo.switchAccount(accountId);
     await primary.service.startCredentialSyncWithPeer([accountId], follower.id);
     await follower.service.poll();
+    let home: string | undefined;
+    const select = vi.fn(async (value?: string) => { home = value; });
+    registerFollowerRouter({ current: () => home, select });
     await follower.repo.switchAccount(accountId);
-    expect(await follower.authFile.readAuthFile()).toMatchObject({ tokens: { refresh_token: "" } });
+    const authPath = path.join(home!, "auth.json");
+    expect(JSON.parse(await readFile(authPath, "utf8"))).toMatchObject({ tokens: { refresh_token: "" } });
+    expect(follower.authFile.writeAuthFile).not.toHaveBeenCalled();
 
     const syncId = primary.service.getDashboardView().credentialSyncs![0]!.syncId;
-    follower.authFile.clearAuthFileIf.mockRejectedValueOnce(new Error("Injected credential cleanup failure"));
+    select.mockRejectedValueOnce(new Error("Injected credential cleanup failure"));
     if (role === "primary") {
       await primary.service.stopCredentialSyncForAccount(accountId, syncId);
       await follower.service.poll();
@@ -448,9 +455,10 @@ it.each(["primary", "follower"] as const)("clears the follower Codex login when 
     }
 
     expect(await follower.repo.getAccount(accountId)).toMatchObject({ credentialSync: { syncId } });
-    expect(await follower.authFile.readAuthFile()).toBeDefined();
+    expect(await stat(authPath)).toBeDefined();
     await follower.service.poll();
     expect(await follower.repo.getAccount(accountId)).toBeUndefined();
+    await expect(stat(authPath)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await follower.authFile.readAuthFile()).toBeUndefined();
     expect(await primary.authFile.readAuthFile()).toBeDefined();
     expect(await primary.repo.getAccount(accountId)).toBeDefined();

@@ -1,3 +1,4 @@
+import { activeFollowerHome } from "../codex/followerHome";
 import { execFile } from "node:child_process";
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
@@ -33,7 +34,7 @@ export type CodexSessionLockCleanupOptions = {
  * current window remain reported as active.
  */
 export async function clearStaleCodexSessionLocks(
-  codexHome = getCodexHome(),
+  codexHome = activeFollowerHome() ?? getCodexHome(),
   options: CodexSessionLockCleanupOptions = {}
 ): Promise<CodexSessionLockCleanupResult> {
   const lockDirectory = path.join(codexHome, "thread-writer-locks");

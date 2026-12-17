@@ -106,6 +106,7 @@ const MAX_GATEWAY_QUOTA_ERROR_BODY_BYTES = 64 * 1024;
 const CHATGPT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
 
 const runtimeConfig = process.env.CODEX_ACCOUNTS_REAL_CLI ? {} : readRuntimeConfig();
+if (runtimeConfig.codexHome && path.isAbsolute(runtimeConfig.codexHome)) process.env.CODEX_HOME = runtimeConfig.codexHome;
 const realCliPath = process.env.CODEX_ACCOUNTS_REAL_CLI || runtimeConfig.realCliPath;
 const forceHttpTransport = runtimeConfig.forceHttpTransport !== false;
 let forceFastMode = runtimeConfig.forceFastMode === true;

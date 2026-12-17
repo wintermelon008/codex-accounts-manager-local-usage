@@ -1,3 +1,4 @@
+import { activeFollowerHome, personalIdeHome } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import * as os from "node:os";
@@ -987,7 +988,7 @@ export function findAccountTokenUsageWindow(
 }
 
 function defaultSessionsPath(): string {
-  const codexHome = process.env["CODEX_HOME"]?.trim() || path.join(os.homedir(), ".codex");
+  const codexHome = activeFollowerHome() || personalIdeHome() || process.env["CODEX_HOME"]?.trim() || path.join(os.homedir(), ".codex");
   return path.join(codexHome, "sessions");
 }
 

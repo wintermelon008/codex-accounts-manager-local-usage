@@ -1,16 +1,29 @@
 # Codex Accounts Manager · Local Build
 
+本地 VS Code 的个人账号共用 Manager 存储下的 `ide-home`，主从同步的每个从账号各用 `follower-homes` 下的独立目录。首次安装后重载已有窗口，后续跨目录切换时按提示重载。旧会话不会自动迁移。此功能不改变云端历史或远程窗口。
+
 [English](README.en.md) · 简体中文
 
 面向 VS Code 的多 Codex 账号管理扩展：导入或 OAuth 添加账号、查看配额、切换当前 `auth.json`，并提供本机用量、实验性无感切号和可选的本地集成。
 
-> 这是本仓库的独立本地版本。本文说明的是 `0.1.21-l15` 本地发布构建。
+> 这是本仓库的独立本地版本。本文说明的是 `0.1.21-l19` 本地发布构建。
 
 本版本加入 GPT-6.3 Astra 价格估算与 Max 推理档位兼容，并修复共享用量跨窗口刷新和共享健康检查定时器清理。
 
+### 个人配置与历史迁移
+
+从源码打包需要 Go。安装 VSIX 无需安装 Go。
+
+在本机个人窗口打开命令面板，搜索 `Codex Accounts`。无需单独启动器。
+
+- **关联个人 Skills 和全局 AGENTS.md** 在启动时自动执行，也可手动补齐。来源为用户主目录下的 `.codex/skills/*/SKILL.md` 所在目录和 `.codex/AGENTS.md`。跳过隐藏目录、链接来源和同名冲突。通过链接编辑会同时影响两端。每个从账号单独使用自己的目录。
+- **迁移本机 VS Code 历史会话** 先预览。仅复制保留桌面记录。备份后移出会清理对应的本地历史、子任务、文件和侧栏索引。请先退出桌面端并暂停其他会话，再操作。最近 15 分钟有更新的会话暂留。冲突或数据库结构不兼容时停止。完成后重载插件窗口并重新打开桌面端。
+- 仅处理本地 `state_5.sqlite` 中明确标记为 VS Code 的记录及其子任务。需要 VS Code 内置 Node 支持 `node:sqlite`。移出前的数据库快照和相关文件保存在 Manager 私有目录的 `history-backups` 下。备份可能含其他本机会话，请妥善保管。恢复前关闭两端、另存现状，再按原目录结构还原快照，避免混用旧 WAL 文件。
+- Windows 原生 x64 直接使用包内程序。Skills 使用目录联接，指令文件优先使用符号链接，权限不足时回退到同卷硬链接。跨卷或编辑器替换文件导致冲突时保留现有文件并提示。该功能不覆盖 WSL、远程宿主、云端记录或同一系统用户主动读取其他目录。切换目录后需重载窗口。
+
 ## 三分钟开始
 
-1. 安装本仓库提供或自行构建的 `0.1.21-l15` `.vsix`。
+1. 安装本仓库提供或自行构建的 `0.1.21-l19` `.vsix`。
 2. 从命令面板运行 `Codex Accounts: Add Account via OAuth`，或 `Codex Accounts: Import Current auth.json`。
 3. 运行 `Codex Accounts: Show Quota Summary`，在 Dashboard 中刷新配额、切换账号和管理备份。
 
@@ -70,9 +83,9 @@
 
 ### 使用本地版本
 
-Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.21-l15-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
+Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.21-l19-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
 
-从本仓库获得 `codex-account-manager-<version>.vsix`（本地发布版使用 `0.1.21-l15`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
+从本仓库获得 `codex-account-manager-<version>.vsix`（本地发布版使用 `0.1.21-l19`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

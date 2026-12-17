@@ -1,3 +1,4 @@
+import { activeFollowerHome, followerHome, isFollower, selectFollowerHome } from "../../codex/followerHome";
 import * as vscode from "vscode";
 import { loginWithOAuth } from "../../auth";
 import {
@@ -376,9 +377,34 @@ export class AccountsWorkbench {
       clearSeamlessSwitchPriority();
     }
     initAutoSwitchRuntimeState(this.context);
+    // Remember the previously selected Manager identity before an empty IDE
+    // home is reconciled. Never bootstrap from desktop auth.json.
+    const initialAccount = !vscode.env.remoteName && !activeFollowerHome()
+      ? (await this.repo.listAccounts()).find(item => item.providerActive ?? item.isActive)
+      : undefined;
     await measureStep("repo.init", async () => {
       await this.repo.init();
     });
+    if (!vscode.env.remoteName) {
+      const accounts = await this.repo.listAccounts();
+      const currentHome = activeFollowerHome();
+      const selected = currentHome
+        ? accounts.find(item => isFollower(item) && followerHome(this.privateStatePaths.root, item.id) === currentHome)
+        : accounts.find(item => isFollower(item) && (item.providerActive ?? item.isActive));
+      try {
+        // Also refresh the real CLI path after an official extension update.
+        if (selected) await this.repo.switchAccount(selected.id);
+        else if (!currentHome || accounts.length) {
+          await selectFollowerHome();
+          if (!currentHome && initialAccount && !isSub2ApiAccount(initialAccount) &&
+              !accounts.some(item => item.isActive) && !initialAccount.isHidden) {
+            await this.repo.switchAccount(initialAccount.id);
+          }
+        }
+      } catch (error) {
+        void vscode.window.showWarningMessage("从端隔离未就绪，请重新选择账号。" + getErrorMessage(error));
+      }
+    }
     await measureStep("daemon.ensure", () => this.initializeManagedDaemon());
     await measureStep("accountSharing.init", async () => {
       try {
@@ -1178,6 +1204,12 @@ export class AccountsWorkbench {
       this.authRevokedAccountIds.delete(accountId);
     }
     const account = await this.repo.getAccount(accountId);
+    if (isFollower(account) || activeFollowerHome()) {
+      if (source !== "manual" || this.hotSwitchRuntime.isGatewayActive() || (account && isSub2ApiAccount(account))) {
+        return { status: "failed", message: "请在本地手动切换从端账号，跨目录切换需要重载窗口。" };
+      }
+      return { status: "unavailable" };
+    }
     if (account && isSub2ApiAccount(account)) {
       if (source !== "manual") {
         return { status: "suppressed", reason: "gatewayActive" };
