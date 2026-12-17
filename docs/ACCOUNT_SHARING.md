@@ -134,22 +134,22 @@ macOS 安装 Tailscale 客户端并登录后，可以在终端运行 `curl --max
 
 ### 2. 安装最新核心 Manager
 
-Windows 和 macOS 可以安装同一份通用 VSIX。以下命令用 `0.1.21-l15` 文件名举例，安装时使用你下载的版本：
+Windows 和 macOS 可以安装同一份通用 VSIX。以下命令用 `0.1.22` 文件名举例，安装时使用你下载的版本：
 
 ```text
-codex-account-manager-0.1.21-l15.vsix
+codex-account-manager-0.1.22.vsix
 ```
 
 macOS 和 Ubuntu：
 
 ```bash
-code --install-extension ./codex-account-manager-0.1.21-l15.vsix --force
+code --install-extension ./codex-account-manager-0.1.22.vsix --force
 ```
 
 Windows PowerShell：
 
 ```powershell
-code --install-extension .\codex-account-manager-0.1.21-l15.vsix --force
+code --install-extension .\codex-account-manager-0.1.22.vsix --force
 ```
 
 也可以在 VS Code 中执行 **Extensions: Install from VSIX…**。安装后必须 reload；如果使用 Remote-SSH，VSIX 必须安装在真正运行 Manager、Codex `auth.json` 和扩展状态的远端扩展宿主，而不是只安装在本地窗口。
@@ -216,7 +216,7 @@ Relay 为每个同步关系保留一个端到端加密的最新凭据快照和�
 
 使用 Relay 时，从设备的 Manager 连接成功后会自动统计并上传共享账号用量，随后每 5 分钟重算并上传加密快照。Windows 和 macOS 均支持。Relay 保留最新一份待接收快照，从设备离线后主设备仍可接收它。
 
-直连从设备在发现用量缓存更新时自动上报。上报的最小间隔默认 10 分钟，可在设置面板调整为 10–60 分钟。本机用量面板的 **刷新本机用量** 重算本机统计。
+直连从设备会在缓存缺失或过期时后台扫描各从账号的当前和归档会话，再按同步关系向对应主设备上报汇总。上报的最小间隔默认 10 分钟，可在设置面板调整为 10–60 分钟。本机用量面板的 **刷新本机用量** 重算本机统计。
 
 从设备的 Manager 在线即可处理请求，统计完成后立即回传。主设备由 daemon 执行共享时，卡片上的刷新指令会按同步关系保存在本机，断线和重启后持续投递，直到收到结果。等待期间保留上次用量。走 Relay 时，服务端需要支持重新统计请求。
 

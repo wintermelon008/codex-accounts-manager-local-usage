@@ -6,9 +6,9 @@ Local VS Code uses `ide-home` for personal accounts and a separate directory und
 
 A VS Code extension for managing multiple Codex accounts: add or import accounts, inspect quota, switch the active `auth.json`, and optionally use local usage analytics, experimental seamless switching, and local integrations.
 
-> This is the independent local build from this repository. This guide describes the `0.1.21-l20` local release build.
+> This is the independent local build from this repository. This guide describes the `0.1.22` local release build.
 
-This build adds GPT-6.3 Astra price estimates and Max reasoning compatibility, and fixes cross-window shared-usage refresh and sharing health-timer cleanup.
+Version 0.1.22 separates local IDE sessions from desktop sessions, adds history migration and personal settings sharing, and tracks usage across follower profiles. Windows x64 and Apple Silicon Macs use the same VSIX.
 
 ### Follower usage
 
@@ -27,11 +27,11 @@ Open the Command Palette in a local personal window and search for `Codex Accoun
 
 ## Start in three minutes
 
-1. Install a `0.1.21-l20` `.vsix` supplied by, or built from, this repository.
+1. Install a `0.1.22` `.vsix` supplied by, or built from, this repository.
 2. Run `Codex Accounts: Add Account via OAuth`, or `Codex Accounts: Import Current auth.json`.
 3. Run `Codex Accounts: Show Quota Summary` to refresh quota, switch accounts, and manage backups from the Dashboard.
 
-On first launch, the extension can bind and refresh an existing local Codex `auth.json`. Account records and credentials remain on the current local/remote extension host; switching updates that host's active Codex `auth.json`.
+Local switches update the selected IDE profile’s `auth.json`. Switch follower profiles manually. They are excluded from automatic and seamless switching. Reload all Codex windows after switching directories.
 
 ## Features and prerequisites
 
@@ -87,9 +87,9 @@ The local usage panel shows at most eight rows: `24h` uses eight 3-hour buckets,
 
 ### Use the local build
 
-On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.21-l20-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
+On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.22-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
 
-Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.21-l20` for the current local release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
+Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.22` for the current local release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force
