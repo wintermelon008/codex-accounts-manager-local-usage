@@ -1,14 +1,20 @@
 # Codex Accounts Manager · Local Build
 
-Local VS Code uses `ide-home` for personal accounts and a separate directory under `follower-homes` for each sync follower. Reload existing windows after installation and when switching profiles. Existing chats are not automatically migrated. Cloud history and remote windows are outside this feature.
+Local VS Code uses `ide-home` for personal accounts and a separate directory under `follower-homes` for each sync follower. Reload existing windows after installation and when switching profiles. Personal chat migration is manual. Cloud history and remote windows are outside this feature.
 
 [简体中文](README.md) · English
 
 A VS Code extension for managing multiple Codex accounts: add or import accounts, inspect quota, switch the active `auth.json`, and optionally use local usage analytics, experimental seamless switching, and local integrations.
 
-> This is the independent local build from this repository. This guide describes the `0.1.22` local release build.
+> This is the independent local build from this repository. This guide describes the `0.1.22-l1` local release build.
 
-Version 0.1.22 separates local IDE sessions from desktop sessions, adds history migration and personal settings sharing, and tracks usage across follower profiles. Windows x64 and Apple Silicon Macs use the same VSIX.
+Version 0.1.22-l1 separates local IDE sessions from desktop sessions, adds history migration and personal settings sharing, and tracks usage across follower profiles. Windows x64 and Apple Silicon Macs use the same VSIX.
+
+### Upgrading follower devices
+
+Quit the desktop app and reload the original VS Code profile after updating. Keep the existing pairing. Manager removes matching legacy access-only logins from the default desktop directory and matching macOS Keychain entry even when Manager credentials are missing. Active syncs can recover missing credentials from the original encrypted snapshot when available. Expired credentials still require primary renewal. This cannot revoke separate ChatGPT sessions or issued tokens.
+
+Only local VS Code threads matching the user, account and sharing period are moved automatically. Protect the private history-backups folder as it can contain other local conversations. Ambiguous records stay in place. Reload again after busy sessions become idle.
 
 ### Follower usage
 
@@ -27,7 +33,7 @@ Open the Command Palette in a local personal window and search for `Codex Accoun
 
 ## Start in three minutes
 
-1. Install a `0.1.22` `.vsix` supplied by, or built from, this repository.
+1. Install a `0.1.22-l1` `.vsix` supplied by, or built from, this repository.
 2. Run `Codex Accounts: Add Account via OAuth`, or `Codex Accounts: Import Current auth.json`.
 3. Run `Codex Accounts: Show Quota Summary` to refresh quota, switch accounts, and manage backups from the Dashboard.
 
@@ -87,9 +93,9 @@ The local usage panel shows at most eight rows: `24h` uses eight 3-hour buckets,
 
 ### Use the local build
 
-On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.22-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
+On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.22-l1-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
 
-Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.22` for the current local release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
+Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.22-l1` for the current local release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

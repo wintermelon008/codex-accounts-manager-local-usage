@@ -1,14 +1,20 @@
 # Codex Accounts Manager · Local Build
 
-本地 VS Code 的个人账号共用 Manager 存储下的 `ide-home`，主从同步的每个从账号各用 `follower-homes` 下的独立目录。首次安装后重载已有窗口，后续跨目录切换时按提示重载。旧会话不会自动迁移。此功能不改变云端历史或远程窗口。
+本地 VS Code 的个人账号共用 Manager 存储下的 `ide-home`，主从同步的每个从账号各用 `follower-homes` 下的独立目录。首次安装后重载已有窗口，后续跨目录切换时按提示重载。个人历史由用户手动迁移。此功能不改变云端历史或远程窗口。
 
 [English](README.en.md) · 简体中文
 
 面向 VS Code 的多 Codex 账号管理扩展：导入或 OAuth 添加账号、查看配额、切换当前 `auth.json`，并提供本机用量、实验性无感切号和可选的本地集成。
 
-> 这是本仓库的独立本地版本。本文说明的是 `0.1.22` 本地发布构建。
+> 这是本仓库的独立本地版本。本文说明的是 `0.1.22-l1` 本地发布构建。
 
-0.1.22 将本机插件与桌面端的会话分开，新增历史迁移、个人配置共享和多从账号用量统计。Windows x64 和 Apple Silicon Mac 使用同一份 VSIX。
+0.1.22-l1 将本机插件与桌面端的会话分开，新增历史迁移、个人配置共享和多从账号用量统计。Windows x64 和 Apple Silicon Mac 使用同一份 VSIX。
+
+### 从端升级
+
+在原 VS Code 用户配置中升级，完全退出桌面客户端并重载 VS Code。无需取消共享或重新配对。Manager 清理默认桌面目录内可确认的旧版从账号登录，并在 macOS 核对对应钥匙串项。旧进程写回同一文件时会重新检查。此功能不撤销 ChatGPT 独立登录、云端会话或已发放的访问令牌。
+
+升级时只迁移创建者用户、账号和共享时间范围均匹配的旧 VS Code 会话，先备份到 Manager 私有目录的 `history-backups`。备份可能包含本机其他会话，请勿分享。无法确定归属的记录留在原处。占用中的会话等空闲后重载再试。缺少 Manager 登录时，仍然清理匹配的桌面登录。原配对有效、同步服务可达时可从原加密快照恢复。过期凭据需等待主设备续期。
 
 ### 从端用量监控
 
@@ -27,7 +33,7 @@
 
 ## 三分钟开始
 
-1. 安装本仓库提供或自行构建的 `0.1.22` `.vsix`。
+1. 安装本仓库提供或自行构建的 `0.1.22-l1` `.vsix`。
 2. 从命令面板运行 `Codex Accounts: Add Account via OAuth`，或 `Codex Accounts: Import Current auth.json`。
 3. 运行 `Codex Accounts: Show Quota Summary`，在 Dashboard 中刷新配额、切换账号和管理备份。
 
@@ -87,9 +93,9 @@
 
 ### 使用本地版本
 
-Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.22-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
+Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.22-l1-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
 
-从本仓库获得 `codex-account-manager-<version>.vsix`（本地发布版使用 `0.1.22`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
+从本仓库获得 `codex-account-manager-<version>.vsix`（本地发布版使用 `0.1.22-l1`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

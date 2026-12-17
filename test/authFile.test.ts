@@ -49,7 +49,9 @@ it("checks the macOS Keychain identity separately from auth.json", async () => {
   await expect(readFile(getAuthJsonPath())).rejects.toMatchObject({ code: "ENOENT" });
   expect(security.mock.calls.map(([args]) => args[0])).toEqual(["find-generic-password"]);
 
-  security.mockImplementationOnce(() => { throw Object.assign(new Error("Item missing"), { code: 44 }); });
+  security.mockImplementationOnce(() => {
+    throw Object.assign(new Error("Item missing"), { code: 44 });
+  });
   await expect(clearAuthFileIf(matches)).resolves.toBeUndefined();
 });
 
@@ -62,4 +64,26 @@ it("checks the macOS Keychain even when auth.json contains incomplete JSON", asy
 
   expect(await readFile(getAuthJsonPath(), "utf8")).toBe("{");
   expect(security.mock.calls.map(([args]) => args[0])).toEqual(["find-generic-password", "delete-generic-password"]);
+});
+
+it("cleans the legacy desktop Keychain entry separately from the plugin login", async () => {
+  const { clearStoredLogin } = await import("../src/codex/authFile");
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const { createHash } = await import("node:crypto");
+  const desktop = await fs.mkdtemp(path.join(path.dirname(getAuthJsonPath()), "桌面 profile "));
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  await writeFile(getAuthJsonPath(), auth("plugin"));
+  await writeFile(path.join(desktop, "auth.json"), auth("personal"));
+  security.mockReturnValueOnce(auth("shared"));
+  expect(await clearStoredLogin(desktop, matches)).toBe(true);
+  expect(await readFile(getAuthJsonPath(), "utf8")).toBe(auth("plugin"));
+  expect(await readFile(path.join(desktop, "auth.json"), "utf8")).toBe(auth("personal"));
+  const account =
+    "cli|" +
+    createHash("sha256")
+      .update(await fs.realpath(desktop))
+      .digest("hex")
+      .slice(0, 16);
+  expect(security).toHaveBeenCalledWith(["delete-generic-password", "-s", "Codex Auth", "-a", account]);
 });

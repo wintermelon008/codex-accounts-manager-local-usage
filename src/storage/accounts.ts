@@ -602,6 +602,47 @@ export class AccountsRepository {
     };
   }
 
+  // Only repair an existing follower, never recreate a stopped sync or
+  // replace a newer local token with an older copy of the same revision.
+  async restoreMissingFollowerLogin(
+    accountId: string,
+    syncId: string,
+    peerUserId: string,
+    tokens: CodexTokens
+  ): Promise<boolean> {
+    return this.withAccountTokenWriteLease(accountId, async () => {
+      this.invalidateIndexCache();
+      const account = await this.getAccount(accountId);
+      if (
+        !account ||
+        account.credentialSync?.role !== "follower" ||
+        account.credentialSync.syncId !== syncId ||
+        account.credentialSync.peerUserId !== peerUserId
+      )
+        return false;
+      const saved = await this.secretStore.getTokens(accountId);
+      if (saved?.idToken && saved.accessToken) return false;
+      const recovered = { ...tokens, refreshToken: undefined, accountId: account.accountId ?? tokens.accountId };
+      if (
+        !matchesFollowerAuth(
+          {
+            OPENAI_API_KEY: null,
+            tokens: { id_token: tokens.idToken, access_token: tokens.accessToken, account_id: tokens.accountId }
+          },
+          account
+        )
+      )
+        return false;
+      await this.secretStore.setTokens(accountId, recovered);
+      this.invalidateTokenCache(accountId);
+      if (activeFollowerHome() === followerHome(this.privateStatePaths.root, accountId)) {
+        await this.persistActiveTokens(account, recovered);
+      }
+      this.notifyTokensChanged([accountId]);
+      return true;
+    });
+  }
+
   /**
    * 获取账号的令牌
    */
@@ -2305,7 +2346,7 @@ export class AccountsRepository {
   }
 }
 
-function matchesFollowerAuth(auth: CodexAuthFile, account: CodexAccountRecord): boolean {
+export function matchesFollowerAuth(auth: CodexAuthFile, account: CodexAccountRecord): boolean {
   const tokens = auth?.tokens;
   if (!tokens?.id_token || !tokens.access_token || auth.OPENAI_API_KEY) {
     return false;

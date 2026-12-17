@@ -69,7 +69,9 @@ export async function readAuthFile(): Promise<CodexAuthFile | undefined> {
     // 文件损坏 / 权限错误 / JSON 解析错误 → 打日志方便排查
     if (personalIdeHome() && !reportedInvalidAuth) {
       reportedInvalidAuth = true;
-      void import("vscode").then(v => v.window.showWarningMessage("当前插件凭据不可用。请重新选择账号或登录，原会话已保留。")).catch(() => undefined);
+      void import("vscode")
+        .then((v) => v.window.showWarningMessage("当前插件凭据不可用。请重新选择账号或登录，原会话已保留。"))
+        .catch(() => undefined);
     }
     console.warn("[codexAccounts] Ignoring unreadable Codex credentials. Sign in again or select another account.");
     return undefined;
@@ -101,7 +103,19 @@ export async function writeAuthFile(tokens: CodexTokens): Promise<void> {
 
 /** Remove each persisted Codex login only if it belongs to the revoked account. */
 export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean): Promise<void> {
-  const filePath = path.join(getCodexHome(), "auth.json");
+  await clearStoredLogin(getCodexHome(), matches);
+}
+
+export async function clearStoredLogin(home: string, matches: (auth: CodexAuthFile) => boolean): Promise<boolean> {
+  let removed = false;
+  const filePath = path.join(home, "auth.json");
+  for (const target of [home, filePath]) {
+    const info = await fs.lstat(target).catch((error: unknown) => {
+      if (!isFileNotFound(error)) throw error;
+      return undefined;
+    });
+    if (info?.isSymbolicLink()) throw new Error("无法清理链接指向的登录文件");
+  }
   const raw = await fs.readFile(filePath, "utf8").catch((error: unknown) => {
     if (!isFileNotFound(error)) {
       throw error;
@@ -110,17 +124,20 @@ export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean)
   });
   const fileAuth = parseStoredAuth(raw);
   if (fileAuth && matches(fileAuth)) {
+    if ((await fs.readFile(filePath, "utf8")) !== raw) throw new Error("登录信息正在更新");
     await fs.rm(filePath, { force: true });
+    removed = true;
   }
 
   if (process.platform === "darwin") {
-    const account = await buildCodexKeychainAccount();
+    const account = await buildCodexKeychainAccount(home);
     const item = ["-s", CODEX_KEYCHAIN_SERVICE, "-a", account];
     try {
       const { stdout } = await runSecurity("security", ["find-generic-password", ...item, "-w"], { timeout: 5_000 });
       const keychainAuth = parseStoredAuth(stdout);
       if (keychainAuth && matches(keychainAuth)) {
         await runSecurity("security", ["delete-generic-password", ...item], { timeout: 5_000 });
+        removed = true;
       }
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === KEYCHAIN_ITEM_NOT_FOUND)) {
@@ -128,6 +145,7 @@ export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean)
       }
     }
   }
+  return removed;
 }
 
 function parseStoredAuth(raw: string | undefined): CodexAuthFile | undefined {
@@ -221,7 +239,10 @@ function buildAuthFile(tokens: CodexTokens): CodexAuthFile {
 async function writeAuthJsonAtomic(filePath: string, content: string): Promise<void> {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`);
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`
+  );
   await fs.writeFile(tmpPath, content, "utf8");
   try {
     await fs.rename(tmpPath, filePath);
@@ -267,8 +288,7 @@ async function syncCodexKeychain(authJsonContent: string): Promise<void> {
  * 计算 Codex Keychain account 标识：cli|<sha256(canonicalize(codex_home))[:16]>。
  * 与 cockpit-tools / codex 官方读取逻辑保持一致。
  */
-async function buildCodexKeychainAccount(): Promise<string> {
-  const home = getCodexHome();
+async function buildCodexKeychainAccount(home = getCodexHome()): Promise<string> {
   let resolved = home;
   try {
     resolved = await fs.realpath(home);

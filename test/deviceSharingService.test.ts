@@ -1,3 +1,6 @@
+import { SecretStore } from "../src/storage/secrets";
+import { cleanFollowerDesktop, upgradeFollowers, legacyFollowerLogin } from "../src/codex/followerUpgrade";
+import { clearStoredLogin } from "../src/codex/authFile";
 import { followerHome, registerFollowerRouter } from "../src/codex/followerHome";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -679,3 +682,111 @@ it("sends both isolated profiles to the primary on direct sync and manual refres
   await primary.service.refreshRemoteAccountUsage(first);
   await expect.poll(read, { timeout: 5000 }).toEqual({ [first]: 125, [second]: 50 });
 }, 15000);
+
+it.each(["direct", "relay"])(
+  "upgrades an existing follower over %s without pairing again and accepts the next primary token",
+  async (transport) => {
+    const relay = transport === "relay" ? await openRelay() : undefined;
+    const options = relay ? { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken } : {};
+    try {
+      const [primary, follower] = await Promise.all([createDevice(options), createDevice(options)]);
+      if (relay) {
+        await Promise.all([primary.service.poll(), follower.service.poll()]);
+        await primary.service.addPeerById(follower.id);
+        await follower.service.poll();
+        await follower.service.acceptRequest(follower.service.getDashboardView().pendingRequests[0]!.id, true);
+        await primary.service.poll();
+      } else {
+        await primary.service.configureDirect(await availableAddress());
+        await pair(primary, follower);
+      }
+      const id = await addAccount(primary, "old-share");
+      await primary.service.startCredentialSyncWithPeer([id], follower.id);
+      await follower.service.poll();
+      const root = getPrivateStatePaths(follower.context).root;
+      const desktop = path.join(root, "旧桌面 & test");
+      await mkdir(desktop);
+      const oldPath = path.join(desktop, "auth.json");
+      const accounts = await follower.repo.listAccounts();
+      const account = accounts.find((a) => a.id === id)!;
+      expect(account.credentialSync?.role).toBe("follower");
+      const syncId = account.credentialSync!.syncId;
+      const initial = await follower.repo.getTokens(id);
+      const auth = buildCodexImportFile(initial!);
+      expect(legacyFollowerLogin(auth, account)).toBe(true);
+      for (const other of [
+        { ...auth, OPENAI_API_KEY: "personal" },
+        { ...auth, tokens: { ...auth.tokens!, refresh_token: "personal" } },
+        { ...auth, tokens: { ...auth.tokens!, refresh_token: undefined } },
+        { ...auth, tokens: { ...auth.tokens!, account_id: "other" } },
+        { ...auth, tokens: { ...auth.tokens!, id_token: "malformed" } }
+      ])
+        expect(legacyFollowerLogin(other, account)).toBe(false);
+      await writeFile(oldPath, JSON.stringify(auth));
+      let current: string | undefined;
+      registerFollowerRouter({
+        current: () => current,
+        select: async (home) => {
+          current = home;
+        }
+      });
+      await follower.repo.switchAccount(id);
+      const cliAuth = path.join(followerHome(root, id), "auth.json");
+      const store = new SecretStore(follower.context.secrets, getPrivateStatePaths(follower.context).accountsSecrets);
+      await store.deleteTokens(id);
+      await rm(cliAuth);
+      expect(await follower.repo.getTokens(id, { forceReload: true })).toBeUndefined();
+      const clear = () =>
+        cleanFollowerDesktop(desktop, accounts, async (dir, match) => {
+          // Exercise native file cleanup on Windows. Never access the developer's Keychain.
+          if (process.platform !== "darwin") return clearStoredLogin(dir, match);
+          if (!match(JSON.parse(await readFile(oldPath, "utf8")))) return false;
+          await rm(oldPath);
+          return true;
+        });
+      expect(await clear()).toBe(true);
+      await expect(stat(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await writeFile(oldPath, JSON.stringify(auth));
+      expect(await clear()).toBe(true);
+      const run = () => upgradeFollowers(root, desktop, path.resolve("runtime/ide-history.cjs"), accounts);
+      await run();
+      expect(await run()).toBeUndefined();
+      await expect
+        .poll(
+          async () => {
+            await primary.service.poll();
+            await follower.service.poll();
+            return (await follower.repo.getTokens(id))?.accessToken;
+          },
+          { timeout: 4000 }
+        )
+        .toBe(initial!.accessToken);
+      expect((await follower.repo.getAccount(id))?.credentialSync?.syncId).toBe(syncId);
+      expect(JSON.parse(await readFile(cliAuth, "utf8")).tokens.access_token).toBe(initial!.accessToken);
+      await primary.repo.updateTokens(id, credentials("old-share", 2));
+      await expect
+        .poll(
+          async () => {
+            await primary.service.poll();
+            await follower.service.poll();
+            return (await follower.repo.getTokens(id))?.accessToken;
+          },
+          { timeout: 5000 }
+        )
+        .toBe(credentials("old-share", 2).accessToken);
+      expect((await follower.repo.getAccount(id))?.credentialSync?.syncId).toBe(syncId);
+      expect(JSON.parse(await readFile(cliAuth, "utf8")).tokens).toMatchObject({
+        access_token: credentials("old-share", 2).accessToken,
+        refresh_token: ""
+      });
+      await expect(stat(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      if (relay)
+        await new Promise<void>((resolve) => {
+          relay.server.close(() => resolve());
+          relay.server.closeAllConnections();
+        });
+    }
+  },
+  15000
+);

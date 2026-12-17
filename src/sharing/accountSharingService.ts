@@ -1389,6 +1389,22 @@ export class AccountSharingService implements vscode.Disposable {
         local = await this.options.direct.adoptFollower(remote);
       }
       if (local && remote.version <= local.version) {
+        if (remote.version === local.version && local.role === "follower" && local.state === "active" &&
+            local.peerUserId === peer.userId && remote.state === "active" && this.repo.restoreMissingFollowerLogin) {
+          try {
+            for (const id of local.accountIds) {
+              const tokens = await this.repo.getTokens(id, { syncExternal: false });
+              if (tokens?.idToken && tokens.accessToken) continue;
+              packageValue ??= this.decryptCredentialSyncSnapshot(remote, peer);
+              const entry = packageValue.accounts.find(item => previewSharedEntry(item).storageId === id);
+              if (entry && await this.repo.restoreMissingFollowerLogin(id, local.syncId, peer.userId, restoreSharedTokens(entry))) {
+                changed = true;
+              }
+            }
+          } catch (error) {
+            publishError ??= error;
+          }
+        }
         if ((local.acknowledgedVersion ?? 0) < local.version) {
           await this.acknowledgeCredentialSyncVersion(local, local.version);
           changed = true;

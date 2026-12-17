@@ -62,7 +62,17 @@ function updateIndex(old, rows) {
     fs.rmSync(tmp, { force: true });
   }
 }
-function migrate({ desktop, personal, mode, expected }) {
+function migrate({ desktop, personal, mode, expected, owner }) {
+  if (
+    owner &&
+    (!owner.userId ||
+      !owner.accountId ||
+      !Number.isSafeInteger(owner.since) ||
+      owner.since <= 0 ||
+      !Number.isSafeInteger(owner.until) ||
+      owner.until < owner.since)
+  )
+    throw Error("缺少从账号归属信息");
   const move = mode === "move",
     preview = mode === "preview";
   if (!["copy", "preview", "move"].includes(mode)) throw Error("无效操作");
@@ -101,7 +111,7 @@ function migrate({ desktop, personal, mode, expected }) {
       }
     }
     if (move) {
-      const folder = safe(path.dirname(personal), "history-backups");
+      const folder = safe(owner ? path.dirname(path.dirname(personal)) : path.dirname(personal), "history-backups");
       backup = path.join(folder, randomUUID());
       ensure(backup);
       for (const a of present) {
@@ -116,28 +126,51 @@ function migrate({ desktop, personal, mode, expected }) {
       if (one("PRAGMA " + a + ".data_version").data_version !== v)
         throw Error("备份期间历史已变化，请关闭桌面端后重试");
     const edges = table("s", "thread_spawn_edges");
-    const recent = all("PRAGMA s.table_info(threads)").some((c) => c.name === "updated_at")
-      ? "updated_at>=unixepoch()-900"
-      : "0";
+    const fields = all("PRAGMA s.table_info(threads)").map((c) => c.name);
+    let scope = "";
+    if (owner) {
+      if (!["creator_user_id", "creator_account_id", "created_at", "updated_at"].every((c) => fields.includes(c)))
+        return { count: 0, skipped: 0, stale: 0, unidentified: true };
+      db.exec("CREATE TEMP TABLE identity(user_id TEXT,account_id TEXT,since INTEGER,until_ms INTEGER)");
+      run("INSERT INTO identity VALUES(?,?,?,?)", owner.userId, owner.accountId, owner.since, owner.until);
+      scope =
+        " AND creator_user_id=(SELECT user_id FROM identity) AND creator_account_id=(SELECT account_id FROM identity) AND created_at*1000 BETWEEN (SELECT since FROM identity) AND (SELECT until_ms FROM identity)";
+    }
+    const recent = fields.includes("updated_at") ? "updated_at>=unixepoch()-900" : "0";
     db.exec(`CREATE TEMP TABLE tree AS WITH RECURSIVE tree(root,id) AS (
-      SELECT id,id FROM s.threads WHERE source='vscode'
+      SELECT id,id FROM s.threads WHERE source='vscode'${scope}
       ${edges ? "UNION SELECT root,e.child_thread_id FROM s.thread_spawn_edges e JOIN tree ON e.parent_thread_id=tree.id JOIN s.threads t ON t.id=e.child_thread_id WHERE t.source LIKE '%subagent%'" : ""})
       SELECT * FROM tree;
       CREATE INDEX tree_id ON tree(id);
       CREATE TEMP TABLE blocked AS SELECT root FROM tree JOIN s.threads USING(id) WHERE ${recent};
+      ${
+        owner
+          ? `INSERT INTO blocked SELECT root FROM tree JOIN s.threads USING(id),identity
+        WHERE (NULLIF(creator_user_id,'') IS NOT NULL AND creator_user_id<>identity.user_id)
+        OR (NULLIF(creator_account_id,'') IS NOT NULL AND creator_account_id<>identity.account_id)
+        OR updated_at IS NULL;`
+          : ""
+      }
       CREATE TEMP TABLE keep AS SELECT DISTINCT id FROM tree WHERE root NOT IN (SELECT root FROM blocked);
       CREATE UNIQUE INDEX keep_id ON keep(id);
-      CREATE TEMP TABLE cleared(id TEXT PRIMARY KEY);
-      INSERT INTO cleared SELECT id FROM s.threads WHERE source='vscode' AND id IN keep`);
+      CREATE TEMP TABLE cleared(id TEXT PRIMARY KEY);`);
+    if (owner) {
+      for (const { id, root } of all("SELECT tree.* FROM tree JOIN keep USING(id)")) {
+        if (!/^[a-z0-9_-]+$/i.test(id)) throw Error("无效的会话标识");
+        if (fs.existsSync(safe(desktop, path.join("thread-writer-locks", id + ".lock"))))
+          run("DELETE FROM keep WHERE id IN (SELECT id FROM tree WHERE root=?)", root);
+      }
+    }
+    db.exec("INSERT INTO cleared SELECT id FROM s.threads WHERE source='vscode' AND id IN keep");
     const catalog = present.includes("cat") && table("cat", "local_thread_catalog");
     const local = "host_id IN (SELECT host_id FROM cat.local_thread_catalog_hosts WHERE host_kind='local')";
-    if (catalog && table("ds", "threads"))
+    if (!owner && catalog && table("ds", "threads"))
       db.exec(
         `INSERT OR IGNORE INTO cleared SELECT thread_id FROM cat.local_thread_catalog WHERE ${local} AND source_kind='vscode' AND thread_id IN (SELECT id FROM ds.threads WHERE source='vscode') AND thread_id NOT IN (SELECT id FROM s.threads)`
       );
     const count = one("SELECT count(*) n FROM s.threads WHERE source='vscode' AND id IN keep").n;
     const stale = one("SELECT count(*) n FROM cleared").n - count;
-    const skipped = one("SELECT count(*) n FROM s.threads WHERE source='vscode'").n - count;
+    const skipped = one("SELECT count(DISTINCT root) n FROM tree").n - count;
     const fingerprint = createHash("sha256")
       .update(JSON.stringify(all("SELECT id FROM cleared ORDER BY id")))
       .digest("hex");
@@ -293,4 +326,9 @@ function migrate({ desktop, personal, mode, expected }) {
   }
 }
 module.exports = { migrate };
-if (parentPort && workerData?.ideHistory) parentPort.postMessage(migrate(workerData));
+if (parentPort && workerData?.ideHistory) {
+  const result = migrate(workerData);
+  if (workerData.owner && workerData.mode === "preview" && result.count) {
+    parentPort.postMessage(migrate({ ...workerData, mode: "move", expected: result.fingerprint }));
+  } else parentPort.postMessage(result);
+}

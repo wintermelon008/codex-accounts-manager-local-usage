@@ -91,3 +91,47 @@ test("different destination content stops removal", (t) => {
   assert.throws(() => start("move", p.fingerprint), /不同内容/);
   assert.equal(query(desktop, state, "SELECT * FROM threads").length, 4);
 });
+
+function ownedHistory(t) {
+  const { desktop, personal, query, state, cat } = fixture(t);
+  query(
+    desktop,
+    state,
+    `ALTER TABLE threads ADD COLUMN creator_user_id TEXT;
+ ALTER TABLE threads ADD COLUMN creator_account_id TEXT;
+ ALTER TABLE threads ADD COLUMN created_at INTEGER;
+ UPDATE threads SET creator_user_id='u',creator_account_id='acct',created_at=2000 WHERE id IN ('a','c','d');
+ INSERT INTO threads VALUES('personal','vscode','',0,'u','other',2000),
+ ('before','vscode','',0,'u','acct',999),('missing','vscode','',0,NULL,NULL,2000),
+ ('after','vscode','',0,'u','acct',4000);`
+  );
+  const owner = { userId: "u", accountId: "acct", since: 1000000, until: 3000000 };
+  const target = join(path.dirname(personal), "follower-homes", "abc");
+  const run = (mode, expected) => migrate({ desktop, personal: target, owner, mode, expected });
+  return { desktop, target, query, state, cat, run };
+}
+test("upgrade moves only the matched follower tree and protects private, recent and ambiguous sessions", (t) => {
+  const { desktop, target, query, state, cat, run } = ownedHistory(t);
+  const p = run("preview");
+  assert.equal(p.count, 1);
+  assert.equal(p.skipped, 1);
+  const r = run("move", p.fingerprint);
+  assert.deepEqual(
+    query(target, state, "SELECT id FROM threads ORDER BY id").map((x) => x.id),
+    ["a", "b"]
+  );
+  assert.equal(query(desktop, state, "SELECT * FROM threads").length, 6);
+  assert.equal(query(desktop, cat, "SELECT * FROM local_thread_catalog").length, 2);
+  assert.equal(query(r.backup, state, "SELECT * FROM threads").length, 8);
+  assert.equal(run("preview").count, 0);
+});
+test("upgrade leaves locked and mixed-owner trees in place", (t) => {
+  const { desktop, query, state, run } = ownedHistory(t);
+  const locks = join(desktop, "thread-writer-locks");
+  fs.mkdirSync(locks);
+  fs.writeFileSync(join(locks, "b.lock"), "");
+  assert.equal(run("preview").count, 0);
+  fs.unlinkSync(join(locks, "b.lock"));
+  query(desktop, state, "UPDATE threads SET creator_user_id='someone' WHERE id='b'");
+  assert.equal(run("preview").count, 0);
+});

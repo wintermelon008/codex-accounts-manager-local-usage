@@ -37,6 +37,8 @@ jobs:
       - name: Verify multi-account follower usage on Windows x64
         if: runner.os == 'Windows'
         run: npx --no-install vitest run test/localUsageAnalytics.test.ts test/deviceSharingService.test.ts --reporter=verbose -t "counts each registered follower|sends both isolated profiles"
+      - name: Verify follower upgrade and renewal without re-pairing
+        run: npx --no-install vitest run test/deviceSharingService.test.ts test/authFile.test.ts --reporter=verbose
       - run: node --test scripts/history.test.cjs
       - run: npm run verify
       - run: npm test
