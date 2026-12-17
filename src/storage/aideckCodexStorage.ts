@@ -1,3 +1,4 @@
+import { isFollower } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
 import * as fs from "fs/promises";
 import * as os from "os";
@@ -97,7 +98,7 @@ export async function listAideckCodexSharedAccounts(): Promise<SharedCodexAccoun
 }
 
 export async function mirrorAideckCodexAccount(account: CodexAccountRecord, tokens?: CodexTokens): Promise<void> {
-  if (!account.id || !account.email || isSub2ApiAccount(account)) {
+  if (isFollower(account) || !account.id || !account.email || isSub2ApiAccount(account)) {
     return;
   }
 

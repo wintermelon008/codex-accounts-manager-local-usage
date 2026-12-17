@@ -1,20 +1,37 @@
 # Codex Accounts Manager · Local Build
 
+Local VS Code uses `ide-home` for personal accounts and a separate directory under `follower-homes` for each sync follower. Reload existing windows after installation and when switching profiles. Existing chats are not automatically migrated. Cloud history and remote windows are outside this feature.
+
 [简体中文](README.md) · English
 
 A VS Code extension for managing multiple Codex accounts: add or import accounts, inspect quota, switch the active `auth.json`, and optionally use local usage analytics, experimental seamless switching, and local integrations.
 
-> This is the independent local build from this repository. This guide describes the `0.1.21-l15` local release build.
+> This is the independent local build from this repository. This guide describes the `0.1.22` local release build.
 
-This build adds GPT-6.3 Astra price estimates and Max reasoning compatibility, and fixes cross-window shared-usage refresh and sharing health-timer cleanup.
+Version 0.1.22 separates local IDE sessions from desktop sessions, adds history migration and personal settings sharing, and tracks usage across follower profiles. Windows x64 and Apple Silicon Macs use the same VSIX.
+
+### Follower usage
+
+Manager scans active and archived sessions for each linked follower and sends each primary only the corresponding usage totals. Switching accounts keeps inactive profiles in the scan. Direct sharing refreshes stale usage in the background at the configured interval (10 minutes by default). Relay scans run every 5 minutes. Manual refresh remains available. Local totals depend on recorded token events with quota windows. Provider quota queries are unchanged.
+
+### Personal settings and local history
+
+Packaging from source requires Go. The VSIX includes the compiled launcher.
+
+Open the Command Palette in a local personal window and search for `Codex Accounts`. No separate launcher is required.
+
+- **关联个人 Skills 和全局 AGENTS.md** links custom skill directories containing SKILL.md and AGENTS.md from the user's .codex folder at startup or on demand. Edits through links affect both apps. Hidden folders, linked sources and collisions are skipped. Followers use their own directories.
+- **迁移本机 VS Code 历史会话** previews local VS Code threads from state_5.sqlite. Choose copy only or move with backup. Quit the desktop app and pause other sessions before moving. This includes subagents, files and local sidebar entries. Threads updated within 15 minutes stay in place. Reload the window and reopen the desktop app afterwards.
+- Requires VS Code with node:sqlite. Protect snapshots under history-backups in Manager storage as they can contain other local chats. For recovery close both apps, save current data and restore the original directory layout without stale WAL files.
+- The native Windows x64 launcher is bundled. Skills use junctions. AGENTS.md uses a file symlink or a same-volume hard link. File replacement may break hard links. Conflicts are preserved. Directory separation does not restrict access by the same OS user or control WSL, remote hosts or cloud history.
 
 ## Start in three minutes
 
-1. Install a `0.1.21-l15` `.vsix` supplied by, or built from, this repository.
+1. Install a `0.1.22` `.vsix` supplied by, or built from, this repository.
 2. Run `Codex Accounts: Add Account via OAuth`, or `Codex Accounts: Import Current auth.json`.
 3. Run `Codex Accounts: Show Quota Summary` to refresh quota, switch accounts, and manage backups from the Dashboard.
 
-On first launch, the extension can bind and refresh an existing local Codex `auth.json`. Account records and credentials remain on the current local/remote extension host; switching updates that host's active Codex `auth.json`.
+Local switches update the selected IDE profile’s `auth.json`. Switch follower profiles manually. They are excluded from automatic and seamless switching. Reload all Codex windows after switching directories.
 
 ## Features and prerequisites
 
@@ -70,9 +87,9 @@ The local usage panel shows at most eight rows: `24h` uses eight 3-hour buckets,
 
 ### Use the local build
 
-On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.21-l15-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
+On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.22-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
 
-Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.21-l15` for the current local release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
+Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.22` for the current local release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

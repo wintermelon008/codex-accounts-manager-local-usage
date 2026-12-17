@@ -1,3 +1,5 @@
+import { extractClaims } from "../utils/jwt";
+import { activeFollowerHome, personalIdeHome } from "../codex/followerHome";
 /**
  * Codex 认证文件操作模块
  *
@@ -16,6 +18,7 @@ import { promisify } from "node:util";
 import { CodexAuthFile, CodexTokens } from "../core/types";
 
 /** macOS 下 Codex 读取凭证的 Keychain service */
+let reportedInvalidAuth = false;
 const CODEX_KEYCHAIN_SERVICE = "Codex Auth";
 const KEYCHAIN_ITEM_NOT_FOUND = 44;
 const runSecurity = promisify(execFile);
@@ -26,6 +29,8 @@ const runSecurity = promisify(execFile);
  * @returns CODEX_HOME 路径
  */
 export function getCodexHome(): string {
+  const personal = personalIdeHome();
+  if (personal) return personal;
   const envHome = process.env["CODEX_HOME"]?.trim();
   if (envHome) {
     return envHome.replace(/^['"]|['"]$/g, "");
@@ -37,7 +42,7 @@ export function getCodexHome(): string {
  * 获取 auth.json 文件路径
  */
 export function getAuthJsonPath(): string {
-  return path.join(getCodexHome(), "auth.json");
+  return path.join(activeFollowerHome() ?? getCodexHome(), "auth.json");
 }
 
 /**
@@ -48,14 +53,25 @@ export function getAuthJsonPath(): string {
 export async function readAuthFile(): Promise<CodexAuthFile | undefined> {
   try {
     const raw = await fs.readFile(getAuthJsonPath(), "utf8");
-    return JSON.parse(raw) as CodexAuthFile;
+    const auth = JSON.parse(raw) as CodexAuthFile;
+    if (personalIdeHome() && auth?.tokens) {
+      const { id_token, access_token } = auth.tokens;
+      if (!id_token || !access_token) throw new Error("Incomplete credentials");
+      extractClaims(id_token, access_token);
+    }
+    reportedInvalidAuth = false;
+    return auth;
   } catch (error) {
     // 文件不存在是正常情况（首次启动或未登录）
     if (isFileNotFound(error)) {
       return undefined;
     }
     // 文件损坏 / 权限错误 / JSON 解析错误 → 打日志方便排查
-    console.warn("[codexAccounts] unable to read auth.json:", error instanceof Error ? error.message : String(error));
+    if (personalIdeHome() && !reportedInvalidAuth) {
+      reportedInvalidAuth = true;
+      void import("vscode").then(v => v.window.showWarningMessage("当前插件凭据不可用。请重新选择账号或登录，原会话已保留。")).catch(() => undefined);
+    }
+    console.warn("[codexAccounts] Ignoring unreadable Codex credentials. Sign in again or select another account.");
     return undefined;
   }
 }
@@ -75,16 +91,17 @@ function isFileNotFound(error: unknown): boolean {
  * @param tokens - 认证令牌
  */
 export async function writeAuthFile(tokens: CodexTokens): Promise<void> {
+  if (activeFollowerHome()) throw new Error("Cannot write desktop credentials while a follower is selected");
   const authFile = await buildAuthFileForWrite(tokens);
   const content = JSON.stringify(authFile, null, 2);
 
-  await writeAuthJsonAtomic(getAuthJsonPath(), content);
+  await writeAuthJsonAtomic(path.join(getCodexHome(), "auth.json"), content);
   await syncCodexKeychain(content);
 }
 
 /** Remove each persisted Codex login only if it belongs to the revoked account. */
 export async function clearAuthFileIf(matches: (auth: CodexAuthFile) => boolean): Promise<void> {
-  const filePath = getAuthJsonPath();
+  const filePath = path.join(getCodexHome(), "auth.json");
   const raw = await fs.readFile(filePath, "utf8").catch((error: unknown) => {
     if (!isFileNotFound(error)) {
       throw error;

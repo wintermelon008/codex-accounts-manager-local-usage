@@ -1,7 +1,7 @@
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import { setTimeout as delay } from "timers/promises";
 import * as vscode from "vscode";
@@ -13,13 +13,15 @@ const PROGRAM_FILES = process.env["ProgramFiles"] ?? "";
 const PROGRAM_FILES_X86 = process.env["ProgramFiles(x86)"] ?? "";
 
 const WINDOWS_APP_CANDIDATES = [
+  path.join(LOCAL_APP_DATA, "Programs", "ChatGPT", "ChatGPT.exe"),
+  path.join(PROGRAM_FILES, "ChatGPT", "ChatGPT.exe"),
   path.join(LOCAL_APP_DATA, "Programs", "Codex", "Codex.exe"),
   path.join(LOCAL_APP_DATA, "Programs", "OpenAI Codex", "Codex.exe"),
   path.join(PROGRAM_FILES, "Codex", "Codex.exe"),
   path.join(PROGRAM_FILES, "OpenAI Codex", "Codex.exe"),
   path.join(PROGRAM_FILES_X86, "Codex", "Codex.exe"),
   path.join(PROGRAM_FILES_X86, "OpenAI Codex", "Codex.exe")
-].filter(Boolean);
+].filter((candidate) => path.win32.isAbsolute(candidate));
 
 const LINUX_APP_CANDIDATES = [
   "/usr/bin/codex",
@@ -28,7 +30,6 @@ const LINUX_APP_CANDIDATES = [
 ];
 
 const MAC_PROCESS_CANDIDATES = ["Codex", "OpenAI Codex"];
-const WINDOWS_PROCESS_CANDIDATES = ["Codex.exe"];
 const LINUX_PROCESS_CANDIDATES = ["codex"];
 const CODEX_APP_PATH_CACHE_TTL_MS = 30_000;
 
@@ -127,22 +128,53 @@ export function getCodexAppCandidates(
   }
 }
 
-async function launchCodexApp(appPath: string): Promise<void> {
+export function desktopEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...source };
+  for (const key of Object.keys(env)) {
+    if (/^(CODEX_HOME$|CODEX_ACCOUNTS_|AIDECK_DATA_DIR$|CODEX_API_KEY$|OPENAI_API_KEY$)/i.test(key)) delete env[key];
+  }
+  return env;
+}
+
+export async function launchCodexApp(appPath: string): Promise<void> {
+  const env = desktopEnvironment(process.env);
   switch (process.platform) {
     case "darwin":
-      await execFileAsync("open", [appPath]);
+      await execFileAsync("/usr/bin/open", [appPath, "--env", "CODEX_HOME=" + path.join(os.homedir(), ".codex")], {
+        env
+      });
       return;
     case "win32":
-      await execFileAsync("cmd", ["/c", "start", "", appPath]);
+      await new Promise<void>((resolve, reject) => {
+        const app = spawn(appPath, [], { env, detached: true, stdio: "ignore", windowsHide: true, shell: false });
+        app.once("error", reject);
+        app.once("spawn", () => {
+          app.unref();
+          resolve();
+        });
+      });
       return;
     case "linux":
-      await execFileAsync(appPath, [], { env: process.env });
+      await execFileAsync(appPath, [], { env });
       return;
     default:
       return;
   }
 }
 
+async function windowsDesktop(launcherPath: string, stop = false): Promise<boolean> {
+  const script =
+    "$apps = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -eq $env:CAM_DESKTOP_PATH }; " +
+    (stop
+      ? "$apps | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction Stop }"
+      : "$apps | ForEach-Object { $_.ProcessId }");
+  const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    env: { ...desktopEnvironment(process.env), CAM_DESKTOP_PATH: path.resolve(launcherPath) },
+    windowsHide: true,
+    timeout: 10000
+  });
+  return /[0-9]/.test(stdout);
+}
 async function forceStopCodexProcesses(launcherPath: string): Promise<void> {
   if (process.platform === "darwin") {
     const executablePath = await resolveMacAppExecutablePath(launcherPath);
@@ -153,6 +185,10 @@ async function forceStopCodexProcesses(launcherPath: string): Promise<void> {
     return;
   }
 
+  if (process.platform === "win32") {
+    await windowsDesktop(launcherPath, true);
+    return;
+  }
   for (const processName of getProcessCandidates()) {
     try {
       await killProcess(processName);
@@ -168,9 +204,6 @@ async function killProcess(processName: string): Promise<void> {
     case "linux":
       await execFileAsync("pkill", ["-x", processName]);
       return;
-    case "win32":
-      await execFileAsync("taskkill", ["/IM", normalizeWindowsProcessName(processName), "/F"]);
-      return;
     default:
       return;
   }
@@ -182,6 +215,7 @@ async function isCodexAppRunning(launcherPath: string): Promise<boolean> {
     return (await listMacAppProcessIds(executablePath)).length > 0;
   }
 
+  if (process.platform === "win32") return windowsDesktop(launcherPath);
   for (const processName of getProcessCandidates()) {
     try {
       await probeProcess(processName);
@@ -233,8 +267,6 @@ function getProcessCandidates(): string[] {
   switch (process.platform) {
     case "darwin":
       return MAC_PROCESS_CANDIDATES;
-    case "win32":
-      return WINDOWS_PROCESS_CANDIDATES;
     case "linux":
       return LINUX_PROCESS_CANDIDATES;
     default:
@@ -248,19 +280,7 @@ async function probeProcess(processName: string): Promise<void> {
     case "linux":
       await execFileAsync("pgrep", ["-x", processName]);
       return;
-    case "win32": {
-      const normalized = normalizeWindowsProcessName(processName);
-      const { stdout } = await execFileAsync("tasklist", ["/FI", `IMAGENAME eq ${normalized}`]);
-      if (!stdout.toLowerCase().includes(normalized.toLowerCase())) {
-        throw new Error(`Process not running: ${normalized}`);
-      }
-      return;
-    }
     default:
       throw new Error("Unsupported platform");
   }
-}
-
-function normalizeWindowsProcessName(processName: string): string {
-  return processName.toLowerCase().endsWith(".exe") ? processName : `${processName}.exe`;
 }

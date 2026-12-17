@@ -1,3 +1,6 @@
+import { installPersonalCommands } from "./codex/personalCommands";
+import { activeFollowerHome, selectFollowerHome } from "./codex/followerHome";
+import { installFollowerRouter } from "./codex/followerRouter";
 import * as vscode from "vscode";
 import type { CodexAccountsIntegrationApi } from "./integrations";
 import {
@@ -23,6 +26,17 @@ let workbench: AccountsWorkbench | undefined;
 export async function activate(context: vscode.ExtensionContext): Promise<CodexAccountsIntegrationApi> {
   await migrateLegacyGlobalStorage(context);
   const privateRoot = getPrivateStatePaths(context).root;
+  if (!vscode.env.remoteName) {
+    installFollowerRouter(context, privateRoot);
+    // VS Code waits for eager activation before onStartupFinished (Codex).
+    // Do not wait for account discovery or network activity to install the CLI.
+    try {
+      await selectFollowerHome(activeFollowerHome());
+    } catch (error) {
+      void vscode.window.showWarningMessage("Codex 隔离启动未完成，请暂勿在插件中创建会话。" + String(error));
+    }
+  }
+  await installPersonalCommands(context, privateRoot);
   await loadManagerControlEnvironment({ privateRoot });
   await initializeConfiguredProxyEnvironment(privateRoot);
   await publishManagerAutomationSettings(privateRoot);
