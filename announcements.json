@@ -2,27 +2,27 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-codex-accounts-0-1-21-l15-gpt-6-3-max",
+      "id": "ann-2026-12-codex-accounts-0-1-22-profiles",
       "type": "feature",
       "priority": 700,
-      "releaseVersion": "0.1.21-l15",
-      "title": "GPT-6.3 Astra and Max reasoning",
-      "summary": "Usage estimates now include GPT-6.3 Astra, and supported Codex threads can use Max reasoning.",
-      "content": "Manager estimates GPT-6.3 Astra input, cached-input, and output usage with the official standard API rates. The seamless runtime also applies Max reasoning after confirming that the selected model supports it.",
+      "releaseVersion": "0.1.22",
+      "title": "Local profiles and shared usage",
+      "summary": "Keep desktop and VS Code sessions separate and track usage across follower accounts.",
+      "content": "Quit the desktop app before upgrading. Manager removes legacy shared logins and keeps existing pairings. Reload VS Code after installation or profile changes. Use the Command Palette to preview and migrate local IDE history. Personal profiles link custom skills and AGENTS.md. Each follower keeps separate settings. The VSIX supports Windows x64 and Apple Silicon Macs.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
       ],
       "showOnce": true,
-      "popup": true,
+      "popup": false,
       "pinned": true,
-      "createdAt": "2026-12-12T00:00:00Z",
+      "createdAt": "2026-12-17T00:00:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "GPT-6.3 Astra 与 Max 推理",
-          "summary": "用量估算已支持 GPT-6.3 Astra，兼容模型可使用 Max 推理档位。",
-          "content": "Manager 按官方标准 API 费率估算 GPT-6.3 Astra 的输入、缓存输入和输出用量；无感运行时会先确认模型支持 Max，再为对应线程应用 Max 推理。"
+          "title": "本机会话隔离与多从账号用量统计",
+          "summary": "插件与桌面端分开保存会话。切换账号后，Manager 继续统计其他从账号的用量。",
+          "content": "升级前请完全退出桌面端。Manager 会清理旧版共享登录并保留原配对。安装或跨目录切换后请重载 VS Code。旧会话可在命令面板搜索“迁移本机”后预览和迁移。个人插件自动关联自定义 Skills 和全局 AGENTS.md，从账号保持独立。Windows x64 和 Apple Silicon Mac 使用同一安装包。"
         }
       }
     }

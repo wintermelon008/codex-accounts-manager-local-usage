@@ -14,6 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
+    timeout-minutes: 20
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -21,8 +22,33 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.25.x"
+          cache: false
       - run: npm ci
+      - name: Check native Windows x64 runner
+        if: runner.os == 'Windows'
+        run: node -e "require('node:assert/strict').equal(process.platform + '-' + process.arch, 'win32-x64')"
+      - run: npm run build:windows-cli
+      - name: Exercise Windows profiles and shared assets
+        if: runner.os == 'Windows'
+        run: npx --no-install vitest run test/followerRouter.test.ts test/ideIsolation.test.ts --reporter=verbose
+      - name: Verify multi-account follower usage on Windows x64
+        if: runner.os == 'Windows'
+        run: npx --no-install vitest run test/localUsageAnalytics.test.ts test/deviceSharingService.test.ts --reporter=verbose -t "counts each registered follower|sends both isolated profiles"
+      - name: Verify follower upgrade and renewal without re-pairing
+        run: npx --no-install vitest run test/deviceSharingService.test.ts test/authFile.test.ts --reporter=verbose
+      - run: node --test scripts/history.test.cjs
       - run: npm run verify
       - run: npm test
       - run: npm --prefix integrations/manager-gateway test
       - run: npm run package
+      - name: Execute the launcher from the Windows x64 VSIX
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vsix = Get-Item ./codex-account-manager-*.vsix
+          $out = Join-Path $env:RUNNER_TEMP 'VSIX 中文 & paths'
+          [IO.Compression.ZipFile]::ExtractToDirectory($vsix.FullName, $out)
+          node scripts/windows-vsix.cjs "$out"

@@ -151,6 +151,7 @@ describe("saved account reauthorization key", () => {
   it("renders primary and follower usage as separate card rows", () => {
     const { tree } = renderCard("healthy", {
       credentialSyncRole: "primary",
+      metrics: [{ key: "hourly", visible: true, label: "5h", windowMinutes: 300 }],
       tokenUsageSources: [
         {
           sourceUserId: "rw_primary_1234567890",
@@ -159,7 +160,7 @@ describe("saved account reauthorization key", () => {
           tokenUsage: {
             status: "tracking",
             window: "hourly",
-            resetAt: 1_800_000_000,
+            resetAt: new Date(2026, 11, 17, 21, 8).getTime() / 1000,
             byModel: [],
             inputTokens: 100,
             cachedInputTokens: 0,
@@ -172,10 +173,11 @@ describe("saved account reauthorization key", () => {
           sourceUserId: "rw_follower_1234567890",
           sourceLabel: "U280",
           sourceRole: "follower",
+          calculatedAt: new Date(2026, 11, 16, 18, 13, 22).getTime(),
           tokenUsage: {
             status: "tracking",
             window: "hourly",
-            resetAt: 1_800_000_000,
+            resetAt: new Date(2026, 11, 16, 19, 10).getTime() / 1000,
             byModel: [],
             inputTokens: 50,
             cachedInputTokens: 0,
@@ -190,6 +192,10 @@ describe("saved account reauthorization key", () => {
     const text = collectText(tree);
     expect(text).toContain("主设备（本机）");
     expect(text).toContain("U280");
+    expect(text).toContain("本轮开始 12/17 16:08");
+    expect(text).toContain("本轮开始 12/16 14:10");
+    expect(text).toContain("最后刷新 12/16 18:13");
+    expect(text).not.toContain("2026");
     expect(text).not.toContain("本轮窗口 Token: 180");
   });
 

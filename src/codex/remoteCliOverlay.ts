@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-const BACKUP_SUFFIX = ".codex-accounts-manager-original";
+export function originalCliPath(cliPath: string): string {
+  return cliPath + ".codex-accounts-manager-original";
+}
 
 export type RemoteCliOverlay = {
   cliPath: string;
@@ -20,7 +23,7 @@ export async function installRemoteCliOverlay(
   launcherPath: string,
   legacyLauncherPaths: readonly string[] = []
 ): Promise<RemoteCliOverlay> {
-  const backupPath = `${cliPath}${BACKUP_SUFFIX}`;
+  const backupPath = originalCliPath(cliPath);
   const normalizedLauncherPath = path.resolve(launcherPath);
   const normalizedLegacyLauncherPaths = legacyLauncherPaths.map((value) => path.resolve(value));
   const entry = await fs.lstat(cliPath);
@@ -38,14 +41,7 @@ export async function installRemoteCliOverlay(
       );
     }
     await fs.access(backupPath);
-    await fs.access(resolvedTarget);
-    await fs.unlink(cliPath);
-    try {
-      await fs.symlink(normalizedLauncherPath, cliPath);
-    } catch (error) {
-      await fs.symlink(resolvedTarget, cliPath).catch(() => undefined);
-      throw error;
-    }
+    await replaceLink(cliPath, normalizedLauncherPath);
     return { cliPath, realCliPath: backupPath, launcherPath: normalizedLauncherPath, installed: true };
   }
 
@@ -53,32 +49,31 @@ export async function installRemoteCliOverlay(
     throw new Error("The remote Codex CLI is not a regular executable file");
   }
 
+  // link is exclusive. Two windows starting together must never overwrite
+  // the original with the other window's launcher.
+  await fs.link(cliPath, backupPath);
   try {
-    await fs.access(backupPath);
-    throw new Error(
-      "A previous Codex Accounts CLI backup already exists; remove the runtime first or restore that backup before installing again"
-    );
+    await replaceLink(cliPath, normalizedLauncherPath);
   } catch (error) {
-    if (isMissingFileError(error)) {
-      // Expected on the first installation.
-    } else {
-      throw error;
-    }
-  }
-
-  await fs.rename(cliPath, backupPath);
-  try {
-    await fs.symlink(normalizedLauncherPath, cliPath);
-  } catch (error) {
-    await fs.rename(backupPath, cliPath).catch(() => undefined);
+    await fs.unlink(backupPath);
     throw error;
   }
   return { cliPath, realCliPath: backupPath, launcherPath: normalizedLauncherPath, installed: true };
 }
 
+export async function replaceLink(file: string, target: string): Promise<void> {
+  const temp = file + "." + randomUUID();
+  await fs.symlink(target, temp);
+  try {
+    await fs.rename(temp, file);
+  } finally {
+    await fs.rm(temp, { force: true });
+  }
+}
+
 /** Restores the bundled CLI only when the current overlay is ours. */
 export async function restoreRemoteCliOverlay(cliPath: string, launcherPath: string): Promise<boolean> {
-  const backupPath = `${cliPath}${BACKUP_SUFFIX}`;
+  const backupPath = originalCliPath(cliPath);
   const normalizedLauncherPath = path.resolve(launcherPath);
   let entry: import("node:fs").Stats;
   try {

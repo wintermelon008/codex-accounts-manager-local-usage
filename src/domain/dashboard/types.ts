@@ -567,6 +567,7 @@ export interface DashboardAccountUsageSourceViewModel {
   sourceLabel: string;
   sourceRole: "primary" | "follower";
   syncId?: string;
+  windowStartedAt?: number; // Unix milliseconds, preserved for cached device reports.
   calculatedAt?: number;
   receivedAt?: number;
   refreshStatus?: DashboardAccountUsageRefreshStatus;

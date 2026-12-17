@@ -1,3 +1,4 @@
+import { activeFollowerHome, isFollower, personalIdeHome, posixFollowerCli, writePrivateFile } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -39,7 +40,9 @@ import {
   GatewayRuntimeStatus
 } from "./hotSwitchBridge";
 import { getCodexHome, readAuthFile, writeAuthFile } from "./authFile";
-import { installRemoteCliOverlay, restoreRemoteCliOverlay } from "./remoteCliOverlay";
+import { IDE_LAUNCHER } from "./ideCli";
+import { childPolicy } from "./childEnvironment";
+import { installRemoteCliOverlay, restoreRemoteCliOverlay, originalCliPath } from "./remoteCliOverlay";
 import type { AccountConcurrencySnapshot, AccountSessionActivity } from "../application/accounts/accountConcurrency";
 
 const HOT_SWITCH_ENABLED = "hotSwitchEnabled";
@@ -482,6 +485,7 @@ export class CodexHotSwitchRuntime implements vscode.Disposable {
     }
     const bridge = this.bridge;
     const account = await this.repo.getAccount(accountId);
+    if (isFollower(account)) throw new Error("Follower profiles require a window reload");
     if (account && isSub2ApiAccount(account)) {
       if (!this.getGatewayRuntimeState()) {
         throw new Error("The Gateway runtime is not configured");
@@ -779,17 +783,23 @@ export class CodexHotSwitchRuntime implements vscode.Disposable {
       await fs.copyFile(sessionQueueSource, sessionQueueDestination);
       await fs.chmod(shimDestination, 0o700);
       await writePosixLauncher(launcherDestination, process.execPath, shimDestination);
-      // The official extension resolves its bundled CLI independently on each
-      // host. Overlay that path on both local and remote hosts so a shared
-      // application-level chatgpt.cliExecutable setting cannot redirect a
-      // remote extension host to a local filesystem path.
-      const cliOverlay = await installRemoteCliOverlay(cliPath, launcherDestination, [
-        path.join(legacyRuntimeDirectory, SHIM_LAUNCHER_FILE)
-      ]);
-      if (cliOverlay.installed) {
-        installedCliOverlay = cliOverlay;
+      // Keep the outer profile launcher in local windows. Remote hosts
+      // do not have a profile selector and use their own shim directly.
+      const personal = personalIdeHome();
+      let realCliPath: string;
+      if (personal) {
+        if ((await fs.readlink(cliPath)) !== path.join(path.dirname(personal), "ide-cli")) {
+          throw new Error("Manager profile launcher is unavailable");
+        }
+        realCliPath = originalCliPath(cliPath);
+        await fs.access(realCliPath);
+      } else {
+        const overlay = await installRemoteCliOverlay(cliPath, launcherDestination, [
+          path.join(legacyRuntimeDirectory, SHIM_LAUNCHER_FILE)
+        ]);
+        if (overlay.installed) installedCliOverlay = overlay;
+        realCliPath = overlay.realCliPath;
       }
-      const realCliPath = cliOverlay.realCliPath;
       await writeJsonAtomically(
         shimConfigDestination,
         {
@@ -800,6 +810,7 @@ export class CodexHotSwitchRuntime implements vscode.Disposable {
           // surface. The shim applies this only after model/list confirms that
           // the selected model advertises Max.
           forceReasoningEffort: "max",
+          codexHome: getCodexHome(),
           runtimeOwnerPath,
           usageAttributionDirectory,
           gateway
@@ -807,7 +818,15 @@ export class CodexHotSwitchRuntime implements vscode.Disposable {
         0o600
       );
 
-      let requiresReload = cliOverlay.installed;
+      let requiresReload = Boolean(installedCliOverlay);
+      if (personal) {
+        const target = path.join(personal, IDE_LAUNCHER);
+        const wrapper = posixFollowerCli(personal, launcherDestination, false, await childPolicy(personal));
+        if ((await fs.readFile(target, "utf8")) !== wrapper) {
+          await writePrivateFile(target, wrapper, 0o700);
+          requiresReload = true;
+        }
+      }
       if (!isRemoteExtensionHost()) {
         const chatgptConfig = vscode.workspace.getConfiguration("chatgpt");
         const currentCliPath = chatgptConfig.get<string | null>("cliExecutable", null);
@@ -1335,7 +1354,8 @@ export function resolveRuntimeAccessTokenIdentity(
 }
 
 export function isHotSwitchEnabled(): boolean {
-  return getCodexAccountsConfiguration().get<boolean>(HOT_SWITCH_ENABLED, false);
+  if (process.platform === "win32" && personalIdeHome()) return false;
+  return !activeFollowerHome() && getCodexAccountsConfiguration().get<boolean>(HOT_SWITCH_ENABLED, false);
 }
 
 export function getHotSwitchGraceSeconds(): number {
@@ -1456,20 +1476,21 @@ function isOpenAiCodexExtensionActive(): boolean {
   return vscode.extensions.getExtension(OPENAI_EXTENSION_ID)?.isActive === true;
 }
 
-async function resolveOpenAiCodexCliPath(): Promise<string> {
+export async function resolveOpenAiCodexCliPath(): Promise<string> {
   const extension = vscode.extensions.getExtension(OPENAI_EXTENSION_ID);
   if (!extension) {
     throw new Error("The official OpenAI Codex extension is not installed");
   }
 
   const platform = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux";
+  if (process.platform === "win32" && process.arch !== "x64") throw new Error("Windows 仅支持 x64 版 VS Code。");
   const architecture = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x86_64" : undefined;
   if (!architecture) {
     throw new Error(`Unsupported Codex architecture: ${process.arch}`);
   }
   const executableName = process.platform === "win32" ? "codex.exe" : "codex";
   const cliPath = path.join(extension.extensionPath, "bin", `${platform}-${architecture}`, executableName);
-  await fs.access(cliPath);
+  await fs.lstat(cliPath);
   return cliPath;
 }
 

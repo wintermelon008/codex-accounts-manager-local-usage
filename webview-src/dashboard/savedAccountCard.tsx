@@ -352,7 +352,8 @@ export function SavedAccountCard(props: {
             <div class="saved-token-usage-sources">
               {account.tokenUsageSources.map((source) => {
                 const status = resolveUsageRefreshStatus(source, now);
-                const calculatedAt = formatTimestamp(source.calculatedAt, "");
+                const calculatedAt = source.calculatedAt ?? source.tokenUsage?.calculatedAt;
+                const startedAt = usageWindowStart(source, account.metrics);
                 return (
                   <div
                     class={`saved-token-usage-source ${source.stale ? "is-stale" : ""}`}
@@ -361,11 +362,6 @@ export function SavedAccountCard(props: {
                   >
                     <div class="saved-token-usage-source-info">
                       <span class="saved-token-usage-source-label" title={source.sourceLabel}>{source.sourceLabel}</span>
-                      {calculatedAt ? (
-                        <span class="saved-token-usage-source-time" title={copy.localUsageUpdated}>
-                          {calculatedAt}
-                        </span>
-                      ) : null}
                     </div>
                     <div class="saved-token-usage-source-value">
                       {formatAccountTokenUsageSource(source, props.lang)}
@@ -375,6 +371,14 @@ export function SavedAccountCard(props: {
                         </span>
                       ) : null}
                     </div>
+                    {startedAt || calculatedAt ? (
+                      <div class="saved-token-usage-source-time">
+                        {source.tokenUsage?.status === "tracking" ? (
+                          <span title={formatTimestamp(startedAt, "")}>{usageCopy.start} {startedAt ? compactUsageTime(startedAt) : "—"}</span>
+                        ) : null}
+                        {calculatedAt ? <span title={formatTimestamp(calculatedAt, "")}>{usageCopy.updatedAt} {compactUsageTime(calculatedAt)}</span> : null}
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}
@@ -823,8 +827,27 @@ function formatAccountTokenUsage(account: DashboardAccountViewModel, lang: Dashb
   return formatTokenUsageSummary(usage, lang);
 }
 
+function compactUsageTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function usageWindowStart(source: DashboardAccountUsageSourceViewModel, metrics: DashboardAccountViewModel["metrics"]) {
+  const usage = source.tokenUsage;
+  if (usage?.status !== "tracking") return undefined;
+  const minutes = metrics.find((metric) => metric.key === usage.window)?.windowMinutes;
+  // Older peers report resetAt in seconds. Use their reset, even for an offline device.
+  const start = source.windowStartedAt ?? (minutes && minutes > 0 ? (usage.resetAt - minutes * 60) * 1000 : undefined);
+  const observed = usage.calculatedAt ?? source.calculatedAt;
+  if (!start || start <= 0 || start >= usage.resetAt * 1000 || (observed && start > observed)) return undefined;
+  return Number.isFinite(new Date(start).getTime()) ? start : undefined;
+}
+
 const sharedUsageCopy = {
   en: {
+    start: "Cycle start",
+    updatedAt: "Last refresh",
     pending: "Waiting for device",
     updated: "Updated",
     cached: "Cached reply",
@@ -832,6 +855,8 @@ const sharedUsageCopy = {
     timedOut: "No update received"
   },
   zh: {
+    start: "本轮开始",
+    updatedAt: "最后刷新",
     pending: "等待设备更新",
     updated: "已更新",
     cached: "仅收到缓存",
@@ -839,6 +864,8 @@ const sharedUsageCopy = {
     timedOut: "本次未收到更新"
   },
   "zh-hant": {
+    start: "本輪開始",
+    updatedAt: "最後更新",
     pending: "等待裝置更新",
     updated: "已更新",
     cached: "僅收到快取",

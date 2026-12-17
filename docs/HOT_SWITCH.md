@@ -69,8 +69,9 @@ Gateway 是安装后才注册的可选传输，并以一个 `accountKind: "sub2a
 1. 导入至少两个属于你且允许使用的 ChatGPT/Codex 账号，并刷新全部配额。
 2. 从命令面板运行 `Codex Accounts: Install Experimental Seamless Runtime`：
    - 普通本地窗口会自动配置启动路径，并提示 reload 一次。
-   - 本地、Remote-SSH、WSL 和 Dev Container 都会把各自主机上的官方 Codex CLI 重命名为同目录的可回滚备份，并把原路径替换为指向该主机 runtime launcher 的符号链接；reload 一次后生效。这样不会把本地 CLI 路径带到远端。
-   - 旧版本写入的 `chatgpt.cliExecutable` 会在本地 runtime overlay 准备好后自动清理；之后官方扩展会恢复使用各主机自己的 bundled CLI 路径。
+   - 本机与 Remote-SSH 分别使用本机和远端的 Codex 启动程序。升级时先打开一次本机窗口，Manager 会在本机入口就绪后清除自己写入的旧 `chatgpt.cliExecutable` 路径。用户自定义路径会保留。已经打开的窗口需要重载才能使用新入口。
+   - 本机账号选择保存在 Manager 私有目录的 `ide-cli`，不写入 VS Code 全局设置。macOS 和 Linux 通过符号链接选择账号，个人账号可以继续使用热切换，从账号直接运行原始程序。Windows x64 使用本机启动程序读取账号选择，不支持热切换。
+   - 原始程序备份在官方扩展的可执行文件旁，文件名为 `codex.codex-accounts-manager-original`，Windows 上为 `codex.exe.codex-accounts-manager-original.exe`。卸载 Manager 后如需恢复官方入口，可以重新安装官方 Codex 扩展。
 3. 打开账号 Dashboard，使用每张账号卡片左下角的开关，将至少两个账号加入无感切号池。也可勾选多个账号后使用“设为无感切号池”或“移出无感切号池”批量操作；同一选择框还可批量“隐藏账号”/“解除隐藏”以及设置 `A/B/C` 分组或移出分组。右上角 `A/B/C` 按钮是无感候选范围筛选；未分组且未隐藏账号不会被筛掉。隐藏会立即移出池并禁止切换到该账号，解除隐藏会重新加入池。
 4. 在 Dashboard 设置中开启：
    - 配额自动刷新，启用非零账号切换阈值建议 `1` 分钟；它只刷新未隐藏、已启用分组的第 `1` 页（最多 `50` 个账号），因此需自动调度的账号应通过隐藏/分组整理到该范围；

@@ -18,3 +18,5 @@ media/webview/dashboard
 private/*
 !private/.gitignore
 !private/README.md
+
+runtime/follower-*.exe

@@ -1,3 +1,4 @@
+import { activeFollowerHome, isFollower } from "../../codex/followerHome";
 import * as vscode from "vscode";
 import type { RuntimeAccountSwitchOptions, RuntimeAccountSwitchOutcome } from "../../codex";
 import type { RuntimeSwitchSource } from "./runtimeSwitchCoordinator";
@@ -390,6 +391,7 @@ async function runSeamlessBalanceSwitchForActiveQuota(
   const active = options.activeAccountId
     ? accounts.find((account) => account.id === options.activeAccountId)
     : globallyActive;
+  if (activeFollowerHome() || isFollower(active) || isFollower(globallyActive)) return false;
   if ((active && !isAutomaticAccount(active)) || (globallyActive && !isAutomaticAccount(globallyActive))) {
     return false;
   }
@@ -407,7 +409,7 @@ async function runSeamlessBalanceSwitchForActiveQuota(
     ? accounts.filter(
         (account) =>
           account.id === active.id ||
-          (isAccountVisibleToSeamlessSwitch(account, config) &&
+          (!isFollower(account) && isAccountVisibleToSeamlessSwitch(account, config) &&
             (!dashboardAccountScope || dashboardAccountScope.has(account.id)))
       )
     : accounts;
@@ -667,6 +669,7 @@ export async function maybeAutoSwitchForActiveQuota(repo: AccountsRepository, vi
   const candidates = accounts
     .filter(
       (account) =>
+        !isFollower(account) &&
         !isCurrentProviderAccount(account) &&
         isAutomaticAccount(account) &&
         account.quotaMode !== "none" &&
@@ -685,6 +688,7 @@ export async function maybeAutoSwitchForActiveQuota(repo: AccountsRepository, vi
     return false;
   }
 
+  if (isFollower(next) || isFollower(active) || activeFollowerHome()) return false;
   const matchedRules = buildMatchedRules();
   await repo.switchAccount(next.id);
   removeSeamlessSwitchPriorityAccount(next.id);

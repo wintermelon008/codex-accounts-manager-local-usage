@@ -30,3 +30,9 @@ vitest.config.mts
 
 out/**/*.d.ts
 out/**/*.d.ts.map
+
+Codex-Follower.zip
+qa-*.md
+
+runtime/follower-*.exe
+!runtime/follower-amd64.exe

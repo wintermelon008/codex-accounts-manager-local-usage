@@ -1,3 +1,4 @@
+import { activeFollowerHome, followerHome, isFollower, selectFollowerHome, writeFollowerAuth } from "../codex/followerHome";
 /**
  * 账号存储仓库
  *
@@ -11,7 +12,7 @@
 
 import { randomUUID } from "node:crypto";
 import * as fs from "fs/promises";
-import * as os from "os";
+
 import * as path from "path";
 import type * as vscode from "vscode";
 import { SecretStore, type SecretStorageLike } from "./secrets";
@@ -601,6 +602,47 @@ export class AccountsRepository {
     };
   }
 
+  // Only repair an existing follower, never recreate a stopped sync or
+  // replace a newer local token with an older copy of the same revision.
+  async restoreMissingFollowerLogin(
+    accountId: string,
+    syncId: string,
+    peerUserId: string,
+    tokens: CodexTokens
+  ): Promise<boolean> {
+    return this.withAccountTokenWriteLease(accountId, async () => {
+      this.invalidateIndexCache();
+      const account = await this.getAccount(accountId);
+      if (
+        !account ||
+        account.credentialSync?.role !== "follower" ||
+        account.credentialSync.syncId !== syncId ||
+        account.credentialSync.peerUserId !== peerUserId
+      )
+        return false;
+      const saved = await this.secretStore.getTokens(accountId);
+      if (saved?.idToken && saved.accessToken) return false;
+      const recovered = { ...tokens, refreshToken: undefined, accountId: account.accountId ?? tokens.accountId };
+      if (
+        !matchesFollowerAuth(
+          {
+            OPENAI_API_KEY: null,
+            tokens: { id_token: tokens.idToken, access_token: tokens.accessToken, account_id: tokens.accountId }
+          },
+          account
+        )
+      )
+        return false;
+      await this.secretStore.setTokens(accountId, recovered);
+      this.invalidateTokenCache(accountId);
+      if (activeFollowerHome() === followerHome(this.privateStatePaths.root, accountId)) {
+        await this.persistActiveTokens(account, recovered);
+      }
+      this.notifyTokensChanged([accountId]);
+      return true;
+    });
+  }
+
   /**
    * 获取账号的令牌
    */
@@ -616,7 +658,7 @@ export class AccountsRepository {
         // SecretStorage or the Aideck mirror for a synthetic OAuth token.
         return undefined;
       }
-      const syncExternal = options.syncExternal !== false;
+      const syncExternal = !isFollower(account) && options.syncExternal !== false;
       const mirrorRevision = syncExternal ? await getAideckCodexAccountRevision(accountId) : undefined;
       // 内存缓存命中时仍核对共享镜像 revision，避免另一宿主的新 token 被 30s TTL 遮蔽。
       const cached = this.tokenCache.get(accountId);
@@ -631,10 +673,9 @@ export class AccountsRepository {
 
       const storedTokens = await this.secretStore.getTokens(accountId);
       let localTokens = storedTokens;
-      if (account?.credentialSync?.role === "follower" && storedTokens?.refreshToken) {
+      if (isFollower(account) && storedTokens) {
         localTokens = { ...storedTokens, refreshToken: undefined };
-        await this.secretStore.setTokens(accountId, localTokens);
-        await mirrorAideckCodexAccount(account, localTokens);
+        if (storedTokens.refreshToken) await this.secretStore.setTokens(accountId, localTokens);
       }
       this.tokenCache.set(accountId, { tokens: localTokens, cachedAt: Date.now(), mirrorRevision });
 
@@ -749,11 +790,10 @@ export class AccountsRepository {
       }
 
       if (account.isActive) {
-        await this.writeAuthFile({
+        await this.persistActiveTokens(account, {
           ...effectiveTokens,
           accountId: account.accountId ?? effectiveTokens.accountId
         });
-        await mirrorAideckCurrentAccount(accountId);
       }
 
       if (shouldWriteIndex) {
@@ -1087,7 +1127,7 @@ export class AccountsRepository {
       this.invalidateTokenCache(id);
       await clearAideckCodexAccountTombstone(id);
       await mirrorAideckCodexAccount(account, storedTokens);
-      if (account.isActive) {
+      if (account.isActive && !isFollower(account)) {
         await mirrorAideckCurrentAccount(id);
       }
     });
@@ -1309,6 +1349,29 @@ export class AccountsRepository {
     return imported;
   }
 
+  private async persistActiveTokens(account: CodexAccountRecord, tokens: CodexTokens, select = false): Promise<void> {
+    if (isFollower(account)) {
+      const home = followerHome(this.privateStatePaths.root, account.id);
+      if (select || activeFollowerHome() === home) {
+        await writeFollowerAuth(home, tokens);
+        if (select) {
+          try {
+            await selectFollowerHome(home);
+          } catch (error) {
+            if (activeFollowerHome() !== home) await fs.rm(path.join(home, "auth.json"), { force: true });
+            throw error;
+          }
+        }
+      }
+      return;
+    }
+    if (select) await selectFollowerHome();
+    if (!activeFollowerHome()) {
+      await this.writeAuthFile(tokens);
+      await mirrorAideckCurrentAccount(account.id);
+    }
+  }
+
   /**
    * 切换账号
    *
@@ -1392,7 +1455,7 @@ export class AccountsRepository {
         })) ?? effectiveTokens;
     }
 
-    await this.writeAuthFile(effectiveTokens);
+    await this.persistActiveTokens(account, effectiveTokens, true);
 
     const nextAccount = switchActiveAccount(index, accountId);
     if (!nextAccount) {
@@ -1400,7 +1463,6 @@ export class AccountsRepository {
     }
 
     await mirrorAideckCodexAccount(nextAccount, effectiveTokens);
-    await mirrorAideckCurrentAccount(accountId);
     this.writeIndex(index);
     await this.flushPendingSave();
 
@@ -1445,7 +1507,11 @@ export class AccountsRepository {
           if (!account || sync?.syncId !== syncId || sync.role !== "follower" || sync.transport !== transport) {
             return;
           }
-          await this.clearAuthFileIf((auth) => matchesFollowerAuth(auth, account));
+          const home = followerHome(this.privateStatePaths.root, accountId);
+          // Only the legacy, access-only login may need cleanup outside the profile.
+          if (!activeFollowerHome()) await this.clearAuthFileIf((auth) => matchesFollowerAuth(auth, account));
+          if (activeFollowerHome() === home) await selectFollowerHome();
+          await fs.rm(path.join(home, "auth.json"), { force: true });
           await this.removeStoredAccount(index, accountId);
           await this.flushPendingSave({ throwOnError: true });
         });
@@ -1816,8 +1882,7 @@ export class AccountsRepository {
         await mirrorAideckCodexAccount(account, effectiveNextTokens);
         this.notifyTokensChanged([accountId]);
         if (account.isActive) {
-          await this.writeAuthFile(effectiveNextTokens);
-          await mirrorAideckCurrentAccount(accountId);
+          await this.persistActiveTokens(account, effectiveNextTokens);
         }
       }
       if (storedTokens && !nextStoredTokens) {
@@ -1929,6 +1994,11 @@ export class AccountsRepository {
     const derivedId = claims?.email
       ? buildAccountStorageId(claims.email, claims.accountId, claims.organizationId)
       : undefined;
+    const matched = index.accounts.find(item => item.id === derivedId);
+    // Never reimport legacy desktop authentication as a follower login.
+    if (isFollower(matched) && matched && activeFollowerHome() !== followerHome(this.privateStatePaths.root, matched.id)) {
+      return;
+    }
     let changed = syncActiveAccountState(index, derivedId);
     let accountDirectoryChangedId: string | undefined;
     if (derivedId && previousActiveId !== derivedId) {
@@ -1946,7 +2016,7 @@ export class AccountsRepository {
           accountId: auth.tokens.account_id ?? claims?.accountId ?? account.accountId
         };
         if (account.credentialSync?.role === "follower" && auth.tokens.refresh_token) {
-          await this.writeAuthFile(nextTokens);
+          await this.persistActiveTokens(account, nextTokens);
         }
         const storedTokens = await this.secretStore.getTokens(derivedId);
 
@@ -1954,7 +2024,7 @@ export class AccountsRepository {
           await this.secretStore.setTokens(derivedId, nextTokens);
           this.invalidateTokenCache(derivedId);
           await mirrorAideckCodexAccount(account, nextTokens);
-          await mirrorAideckCurrentAccount(derivedId);
+          if (!isFollower(account)) await mirrorAideckCurrentAccount(derivedId);
           clearQuotaCacheForAccount(derivedId);
           this.notifyTokensChanged([derivedId]);
           accountDirectoryChangedId = derivedId;
@@ -2153,9 +2223,8 @@ export class AccountsRepository {
    */
   async openCodexHome(): Promise<void> {
     const vscode = await import("vscode");
-    const codexHome = process.env["CODEX_HOME"]?.trim()
-      ? process.env["CODEX_HOME"].replace(/^['"]|['"]$/g, "")
-      : path.join(os.homedir(), ".codex");
+    const { getCodexHome } = await import("../codex/authFile");
+    const codexHome = activeFollowerHome() ?? getCodexHome();
 
     await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(path.join(codexHome, "auth.json")));
   }
@@ -2277,7 +2346,7 @@ export class AccountsRepository {
   }
 }
 
-function matchesFollowerAuth(auth: CodexAuthFile, account: CodexAccountRecord): boolean {
+export function matchesFollowerAuth(auth: CodexAuthFile, account: CodexAccountRecord): boolean {
   const tokens = auth?.tokens;
   if (!tokens?.id_token || !tokens.access_token || auth.OPENAI_API_KEY) {
     return false;

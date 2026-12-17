@@ -1,3 +1,7 @@
+import { cleanFollowerDesktop, upgradeFollowers } from "../../codex/followerUpgrade";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { activeFollowerHome, followerHome, isFollower, selectFollowerHome } from "../../codex/followerHome";
 import * as vscode from "vscode";
 import { loginWithOAuth } from "../../auth";
 import {
@@ -376,9 +380,76 @@ export class AccountsWorkbench {
       clearSeamlessSwitchPriority();
     }
     initAutoSwitchRuntimeState(this.context);
+    // Remember the previously selected Manager identity before an empty IDE
+    // home is reconciled. Never bootstrap from desktop auth.json.
+    const initialAccount = !vscode.env.remoteName && !activeFollowerHome()
+      ? (await this.repo.listAccounts()).find(item => item.providerActive ?? item.isActive)
+      : undefined;
     await measureStep("repo.init", async () => {
       await this.repo.init();
     });
+    if (!vscode.env.remoteName) {
+      const accounts = await this.repo.listAccounts();
+      const desktop = join(homedir(), ".codex");
+      let retryTimer: NodeJS.Timeout | undefined;
+      let disposed = false;
+      const cleanDesktop = async () => {
+        if (disposed) return;
+        try {
+          if (await cleanFollowerDesktop(desktop, await this.repo.listAccounts())) {
+            void vscode.window.showInformationMessage("已清理旧版共享登录。请完全退出并重新打开桌面端，插件共享关系已保留。");
+          }
+        } catch {
+          if (!disposed && !retryTimer) {
+            void vscode.window.showWarningMessage("桌面共享登录清理未完成，请退出桌面端。Manager 将自动重试。");
+            const retry = () => {
+              retryTimer = undefined;
+              void cleanDesktop();
+            };
+            retryTimer = setTimeout(retry, 60_000);
+          }
+        }
+      };
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(desktop, "auth.json"));
+      this.context.subscriptions.push(watcher, watcher.onDidCreate(cleanDesktop), watcher.onDidChange(cleanDesktop), {
+        dispose: () => { disposed = true; clearTimeout(retryTimer); }
+      });
+      await cleanDesktop();
+      const currentHome = activeFollowerHome();
+      const selected = currentHome
+        ? accounts.find(item => isFollower(item) && followerHome(this.privateStatePaths.root, item.id) === currentHome)
+        : accounts.find(item => isFollower(item) && (item.providerActive ?? item.isActive));
+      try {
+        // Also refresh the real CLI path after an official extension update.
+        if (selected) await this.repo.switchAccount(selected.id);
+        else if (!currentHome || accounts.length) {
+          await selectFollowerHome();
+          if (!currentHome && initialAccount && !isSub2ApiAccount(initialAccount) &&
+              !accounts.some(item => item.isActive) && !initialAccount.isHidden) {
+            await this.repo.switchAccount(initialAccount.id);
+          }
+        }
+      } catch (error) {
+        void vscode.window.showWarningMessage("从端隔离未就绪，请重新选择账号。" + getErrorMessage(error));
+      }
+      if (accounts.some(isFollower)) {
+        const result = await upgradeFollowers(
+          this.privateStatePaths.root, desktop, this.context.asAbsolutePath("runtime/ide-history.cjs"),
+          accounts
+        ).catch(() => {
+          void vscode.window.showWarningMessage("从账号升级未完成，请退出桌面端后重载本机窗口重试。");
+        });
+        if (result) {
+          const notes = [
+            result.moved && `已备份并迁移 ${result.moved} 条从账号插件会话。备份在 Manager 私有目录的 history-backups 下。`,
+            result.unidentified && "无法核实归属的历史已保留。",
+            result.retry && "部分项目尚未处理，请退出桌面端并等待会话空闲 15 分钟后重载窗口重试。"
+          ].filter(Boolean).join(" ");
+          if (result.retry) void vscode.window.showWarningMessage(notes);
+          else if (notes) void vscode.window.showInformationMessage(notes);
+        }
+      }
+    }
     await measureStep("daemon.ensure", () => this.initializeManagedDaemon());
     await measureStep("accountSharing.init", async () => {
       try {
@@ -1178,6 +1249,12 @@ export class AccountsWorkbench {
       this.authRevokedAccountIds.delete(accountId);
     }
     const account = await this.repo.getAccount(accountId);
+    if (isFollower(account) || activeFollowerHome()) {
+      if (source !== "manual" || this.hotSwitchRuntime.isGatewayActive() || (account && isSub2ApiAccount(account))) {
+        return { status: "failed", message: "请在本地手动切换从端账号，跨目录切换需要重载窗口。" };
+      }
+      return { status: "unavailable" };
+    }
     if (account && isSub2ApiAccount(account)) {
       if (source !== "manual") {
         return { status: "suppressed", reason: "gatewayActive" };

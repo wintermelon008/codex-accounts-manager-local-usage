@@ -140,10 +140,12 @@ export class ManagerDaemon {
     );
     this.usage = new LocalUsageAnalyticsService({
       globalStoragePath: config.privateRoot,
+      listAccounts: () => this.repo.listAccounts(),
       backgroundRefreshEnabled: true
     });
     this.dailyUsage = new DailyUsageRefresh(new LocalUsageAnalyticsService({
       globalStoragePath: config.privateRoot,
+      listAccounts: () => this.repo.listAccounts(),
       backgroundRefreshEnabled: false
     }));
     if (config.managedSharing) {

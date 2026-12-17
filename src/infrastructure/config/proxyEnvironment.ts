@@ -1,3 +1,4 @@
+import { activeFollowerHome } from "../../codex/followerHome";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { Dispatcher, EnvHttpProxyAgent } from "undici";
@@ -48,7 +49,7 @@ export async function initializeCodexProxyEnvironment(httpsProxyOverride?: strin
  * dispatcher without changing the process-wide dispatcher.
  */
 export async function getConfiguredProxySettings(httpsProxyOverride?: string): Promise<ProxySettings> {
-  const fileEnvironment = await readProxyEnvironmentFile(path.join(getCodexHome(), ".env"));
+  const fileEnvironment = await readProxyEnvironmentFile(path.join(activeFollowerHome() ?? getCodexHome(), ".env"));
   return resolveProxySettings(process.env, fileEnvironment, httpsProxyOverride);
 }
 
