@@ -3794,6 +3794,8 @@ describe("CodexHotSwitchBridge", () => {
           message.params?.recoveryMetadata === "true"
       )
     ).resolves.toMatchObject({ params: { inputText: "Continue." } });
+    // The fixture acknowledges receipt before the shim processes turn/started.
+    await waitFor(async () => (await bridge!.getStatus()).activeTurns === 1);
     await expect(bridge.getStatus()).resolves.toMatchObject({
       capacityRecoveryThreads: 0,
       capacityRecoveryWaitingThreads: 0,
