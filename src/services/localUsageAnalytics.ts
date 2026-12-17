@@ -1,4 +1,4 @@
-import { activeFollowerHome, personalIdeHome } from "../codex/followerHome";
+import { activeFollowerHome, followerHome, isFollower, personalIdeHome } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import * as os from "node:os";
@@ -115,9 +115,10 @@ export async function readCachedAccountTokenUsage(
 export type LocalUsageCombinedScanInput = LocalUsageScanInput & {
   usageAttributionDirectory: string;
   sessionAccounts?: readonly SessionUsageAccount[];
+  followerProfiles?: ReadonlyMap<string, string>;
 };
 
-type SessionUsageAccount = Pick<CodexAccountRecord, "id" | "userId" | "accountId">;
+type SessionUsageAccount = Pick<CodexAccountRecord, "id" | "userId" | "accountId" | "credentialSync">;
 
 export type LocalUsageCombinedScanner = (input: LocalUsageCombinedScanInput) => Promise<LocalUsageSnapshots>;
 
@@ -206,7 +207,6 @@ export class LocalUsageAnalyticsService {
   private snapshot: DashboardLocalUsageViewModel | undefined;
   private accountTokenUsage: AccountTokenUsageSnapshot | undefined;
   private cacheCoverage: LocalUsageCacheCoverage | undefined;
-  private readonly sessionsPath: string;
   private readonly defaultPeriodDays: number;
   private readonly timeZone: string;
   private readonly now: () => number;
@@ -216,7 +216,6 @@ export class LocalUsageAnalyticsService {
   private enabledRanges: DashboardLocalUsageRange[];
 
   constructor(private readonly options: LocalUsageAnalyticsOptions) {
-    this.sessionsPath = options.sessionsPath ?? defaultSessionsPath();
     this.defaultPeriodDays = options.periodDays ?? LOCAL_USAGE_SHORT_PERIOD_DAYS;
     this.timeZone = options.timeZone ?? (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
     this.now = options.now ?? Date.now;
@@ -437,9 +436,20 @@ export class LocalUsageAnalyticsService {
   }
 
   private async scanUsage(periodDays: number): Promise<LocalUsageSnapshots> {
-    const sessionAccounts = process.platform === "win32" ? await this.options.listAccounts?.() : undefined;
+    // Resolve on each refresh. The selected profile and sync membership can
+    // both change during the lifetime of a Dashboard or sharing service.
+    const accounts = (await this.options.listAccounts?.()) ?? [];
+    const followerProfiles = new Map<string, string>();
+    for (const account of accounts) {
+      if (isFollower(account)) {
+        followerProfiles.set(account.id, followerHome(this.options.globalStoragePath, account.id));
+      }
+    }
+    const sessionAccounts =
+      process.platform === "win32" ? accounts.filter((account) => !isFollower(account)) : undefined;
     return this.combinedScanner({
-      sessionsPath: this.sessionsPath,
+      sessionsPath: this.options.sessionsPath ?? defaultSessionsPath(),
+      followerProfiles,
       periodDays,
       shortPeriodDays: LOCAL_USAGE_SHORT_PERIOD_DAYS,
       timeZone: this.timeZone,
@@ -582,21 +592,27 @@ export async function scanLocalUsageAndAccountTokenUsage(
   input: LocalUsageCombinedScanInput
 ): Promise<LocalUsageSnapshots> {
   const attribution = await readUsageAttributionIndex(input.usageAttributionDirectory);
-  return scanLocalUsageSessionsInternal(input, attribution, indexSessionUsageAccounts(input.sessionAccounts ?? []));
+  return scanLocalUsageSessionsInternal(
+    input,
+    attribution,
+    indexSessionUsageAccounts(input.sessionAccounts ?? []),
+    input.followerProfiles
+  );
 }
 
 async function scanLocalUsageSessionsInternal(
   input: LocalUsageScanInput,
   attribution: UsageAttributionIndex,
-  sessionAccounts?: ReadonlyMap<string, string | null>
+  sessionAccounts?: ReadonlyMap<string, string | null>,
+  followerProfiles: ReadonlyMap<string, string> = new Map()
 ): Promise<LocalUsageSnapshots> {
   const shortPeriodDays = Math.max(1, Math.floor(input.shortPeriodDays ?? LOCAL_USAGE_SHORT_PERIOD_DAYS));
   const empty = createEmptySnapshot("unavailable", input.periodDays, input.timeZone, input.now, shortPeriodDays);
   const accountUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
   const accountLifetimeUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
-  const tracksAccountUsage = attribution.recordCount > 0 || Boolean(sessionAccounts?.size);
-  const sessionRoots = getSessionRoots(input.sessionsPath);
-  if (!(await hasDirectory(sessionRoots))) {
+  const tracksAccountUsage = attribution.recordCount > 0 || Boolean(sessionAccounts?.size) || followerProfiles.size > 0;
+  const sources = await usageSources(input.sessionsPath, followerProfiles);
+  if (!sources.length) {
     return {
       localUsage: withRefreshWindow(empty, input.now, input.timeZone),
       accountTokenUsage: createAccountTokenUsageSnapshot(
@@ -637,8 +653,14 @@ async function scanLocalUsageSessionsInternal(
     ) +
       1) *
       DAY_MS;
-  const files = await findJsonlFiles(sessionRoots, oldestRelevantMtime);
-  for (const file of files) {
+  // Deduplicate archived rollouts within each profile, never across owners.
+  const files: Array<{ file: string; owner?: string; local: boolean }> = [];
+  for (const { roots, owner, local } of sources) {
+    for (const file of await findJsonlFiles(roots, oldestRelevantMtime)) {
+      files.push({ file, owner, local });
+    }
+  }
+  for (const { file, owner, local } of files) {
     let currentModel = UNKNOWN_MODEL;
     let fileHasLocalUsage = false;
     let firstSessionMetaSeen = false;
@@ -682,6 +704,9 @@ async function scanLocalUsageSessionsInternal(
         attributedEventCount += 1;
       }
 
+      if (!local) {
+        return;
+      }
       if (includesShortUsage) {
         const bucketStartAt = localUsageBucketStartAt(observation.timestamp, input.timeZone);
         const bucket = by3Hour.get(bucketStartAt);
@@ -745,7 +770,7 @@ async function scanLocalUsageSessionsInternal(
             }
             // A runtime journal tracks account changes within a thread. Use
             // the session creator only for threads that have no such journal.
-            if (sessionAccounts?.size && ![...sessionThreadIds].some((id) => attribution.byThread.has(id))) {
+            if (!owner && sessionAccounts?.size && ![...sessionThreadIds].some((id) => attribution.byThread.has(id))) {
               sessionAccountId = resolveSessionUsageAccount(payload, sessionAccounts);
             }
             isSpawnedSubagent = isSpawnedSubagentSession(payload);
@@ -814,7 +839,7 @@ async function scanLocalUsageSessionsInternal(
         }
 
         const model = currentModel || UNKNOWN_MODEL;
-        const attributionRecord = includesAccountUsage
+        const attributionRecord = includesAccountUsage && !owner
           ? findUsageAttribution(sessionThreadIds, timestamp, attribution.byThread)
           : undefined;
         const quotaWindows = includesAccountUsage ? readTokenUsageQuotaWindows(payload) : [];
@@ -822,7 +847,10 @@ async function scanLocalUsageSessionsInternal(
           usage,
           timestamp,
           model,
-          attributionAccountId: attributionRecord?.a ?? sessionAccountId,
+          // An isolated directory has one owner. A reused thread id or
+          // legacy personal journal must not transfer usage across profiles.
+          attributionAccountId: owner ?? (attributionRecord && followerProfiles.has(attributionRecord.a)
+            ? undefined : attributionRecord?.a ?? sessionAccountId),
           quotaWindows,
           primaryQuotaWindow: selectPrimaryQuotaWindow(quotaWindows),
           afterSubagentBoundary: subagentUsageBoundaryReached
@@ -990,6 +1018,47 @@ export function findAccountTokenUsageWindow(
 function defaultSessionsPath(): string {
   const codexHome = activeFollowerHome() || personalIdeHome() || process.env["CODEX_HOME"]?.trim() || path.join(os.homedir(), ".codex");
   return path.join(codexHome, "sessions");
+}
+
+async function usageSources(sessionsPath: string, profiles: ReadonlyMap<string, string>) {
+  const sources: Array<{ roots: string[]; owner?: string; local: boolean }> = [];
+  const activeHome = path.dirname(path.resolve(sessionsPath));
+  let selectedFollower = false;
+  for (const [owner, home] of profiles) {
+    const local = !path.relative(home, activeHome);
+    selectedFollower ||= local;
+    // Never follow a junction or symlink from one account into another.
+    if (!(await isRealDirectory(path.dirname(home))) || !(await isRealDirectory(home))) {
+      continue;
+    }
+    const roots: string[] = [];
+    for (const root of getSessionRoots(path.join(home, "sessions"))) {
+      if (await isRealDirectory(root)) {
+        roots.push(root);
+      }
+    }
+    if (roots.length) {
+      sources.push({ roots, owner, local });
+    }
+  }
+  if (!selectedFollower && path.basename(path.dirname(activeHome)).toLowerCase() !== "follower-homes") {
+    const roots = getSessionRoots(sessionsPath);
+    if (await hasDirectory(roots)) {
+      sources.push({ roots, local: true });
+    }
+  }
+  return sources;
+}
+
+async function isRealDirectory(target: string): Promise<boolean> {
+  try {
+    return (await fs.lstat(target)).isDirectory();
+  } catch (error) {
+    if (isErrorCode(error, "ENOENT")) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 function getSessionRoots(sessionsPath: string): string[] {

@@ -34,6 +34,9 @@ jobs:
       - name: Exercise Windows profiles and shared assets
         if: runner.os == 'Windows'
         run: npx --no-install vitest run test/followerRouter.test.ts test/ideIsolation.test.ts --reporter=verbose
+      - name: Verify multi-account follower usage on Windows x64
+        if: runner.os == 'Windows'
+        run: npx --no-install vitest run test/localUsageAnalytics.test.ts test/deviceSharingService.test.ts --reporter=verbose -t "counts each registered follower|sends both isolated profiles"
       - run: node --test scripts/history.test.cjs
       - run: npm run verify
       - run: npm test

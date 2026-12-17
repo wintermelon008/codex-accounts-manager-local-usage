@@ -1,3 +1,5 @@
+import { AccountsRepository } from "../storage/accounts";
+import { createNodeAccountsContext } from "./nodeHost";
 import * as path from "node:path";
 import { getErrorMessage } from "../core/errors";
 import { LocalUsageAnalyticsService } from "../services/localUsageAnalytics";
@@ -8,12 +10,14 @@ async function main(): Promise<void> {
     throw new Error("CODEX_ACCOUNTS_PRIVATE_DIR must be an absolute path");
   }
 
+  const repo = new AccountsRepository(createNodeAccountsContext(privateRoot));
   const usage = new LocalUsageAnalyticsService({
     globalStoragePath: privateRoot,
+    listAccounts: () => repo.listAccounts(),
     backgroundRefreshEnabled: false
   });
   const startedAt = Date.now();
-  const refreshed = await usage.refreshNow();
+  const refreshed = await usage.refreshNow().finally(() => repo.dispose());
   const { status, calculatedAt } = await usage.getSnapshot();
   if (!refreshed || status === "loading" || calculatedAt === undefined || calculatedAt < startedAt) {
     throw new Error("The local usage cache did not receive a fresh snapshot");

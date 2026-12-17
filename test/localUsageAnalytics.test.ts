@@ -1,3 +1,4 @@
+import { followerHome, registerFollowerRouter } from "../src/codex/followerHome";
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,6 +27,7 @@ const TIME_ZONE = "Asia/Shanghai";
 const tempDirectories: string[] = [];
 
 afterEach(async () => {
+  registerFollowerRouter(undefined);
   vi.restoreAllMocks();
   await Promise.all(tempDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
@@ -1863,3 +1865,65 @@ function cumulativeTokenCountEvent(
     }
   };
 }
+
+it("counts each registered follower once across switches without mixing the selected local chart", async () => {
+  const root = await createTempDirectory();
+  const personal = path.join(root, "ide-home");
+  const a = followerHome(root, "a");
+  const b = followerHome(root, "b");
+  let current: string | undefined = a;
+  registerFollowerRouter({ personal, current: () => current, select: async () => {} });
+  const accounts = ["a", "b"].map((id) => ({
+    id,
+    credentialSync: { role: "follower" as const, syncId: id, peerUserId: "peer", since: 1 }
+  }));
+  const service = new LocalUsageAnalyticsService({
+    globalStoragePath: root,
+    listAccounts: async () => accounts,
+    now: () => NOW,
+    timeZone: TIME_ZONE,
+    backgroundRefreshEnabled: false
+  });
+  const write = (home: string, totalTokens: number, archived = false) =>
+    writeSession(path.join(home, archived ? "archived_sessions" : "sessions"), "same.jsonl", [
+      { type: "session_meta", payload: { id: "reused-id" } },
+      cumulativeTokenCountEvent(
+        "2026-07-14T01:00:00.000Z",
+        { inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens },
+        undefined,
+        {
+          primary: { resets_at: 1800000000, window_minutes: 300 },
+          secondary: { resets_at: 1800604800, window_minutes: 10080 }
+        }
+      )
+    ]);
+  await write(a, 100);
+  await write(a, 100, true);
+  await write(b, 50, true);
+  await write(personal, 500);
+  await write(followerHome(root, "removed"), 700);
+  await writeUsageAttribution(path.join(root, "hot-switch-runtime", "account-usage-attribution"), [
+    { v: 1, t: Date.parse("2026-07-14T00:59:00.000Z"), th: "reused-id", a: "a" }
+  ]);
+  for (const home of [a, b, undefined]) {
+    current = home;
+    const usage = await service.refreshAccountTokenUsage(1000);
+    expect(Object.keys(usage.windowsByAccount).sort()).toEqual(["a", "b"]);
+    for (const [id, total] of [
+      ["a", 100],
+      ["b", 50]
+    ] as const) {
+      expect(usage.windowsByAccount[id]?.map((w) => w.totalTokens)).toEqual([total, total]);
+      expect(usage.lifetimeByAccount?.[id]?.totalTokens).toBe(total);
+    }
+  }
+  current = b;
+  await service.refreshNow();
+  expect((await service.getSnapshot()).total.totalTokens).toBe(50);
+  await write(a, 125);
+  const updated = await service.refreshAccountTokenUsage(1000);
+  expect(updated.lifetimeByAccount?.["a"]?.totalTokens).toBe(125);
+  expect(updated.lifetimeByAccount?.["b"]?.totalTokens).toBe(50);
+  accounts.pop();
+  expect(Object.keys((await service.refreshAccountTokenUsage(1000)).windowsByAccount)).toEqual(["a"]);
+});

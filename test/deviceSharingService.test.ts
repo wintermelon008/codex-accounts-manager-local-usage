@@ -1,6 +1,6 @@
-import { registerFollowerRouter } from "../src/codex/followerHome";
+import { followerHome, registerFollowerRouter } from "../src/codex/followerHome";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -49,7 +49,7 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true, maxRetries: 4 })));
 });
 
-async function createDevice(options: SharingServiceOptions = {}) {
+async function createDevice(options: SharingServiceOptions = {}, scanSessions = false) {
   const directory = await mkdtemp(path.join(tmpdir(), "manager-device-sharing-"));
   directories.push(directory);
   let auth: CodexAuthFile | undefined;
@@ -75,7 +75,7 @@ async function createDevice(options: SharingServiceOptions = {}) {
   let usage: AccountTokenUsageSnapshot = { status: "ready", isRefreshing: false, windowsByAccount: {}, calculatedAt: Date.now() };
   const service = new DeviceSharingService(context, repo, vi.fn(), {
     ...options,
-    usageAnalytics: { refreshAccountTokenUsage: async () => usage }
+    ...(scanSessions ? {} : { usageAnalytics: { refreshAccountTokenUsage: async () => usage } })
   });
   devices.push({ service, repo });
   await service.initialize();
@@ -635,3 +635,47 @@ it("tries the opposite device as listener when the offered direct address is unr
     await new Promise<void>((resolve) => { relay.server.close(() => resolve()); relay.server.closeAllConnections(); });
   }
 }, 15_000);
+
+it("sends both isolated profiles to the primary on direct sync and manual refresh", async () => {
+  const primary = await createDevice();
+  const follower = await createDevice({}, true);
+  await primary.service.configureDirect(await availableAddress());
+  await pair(primary, follower);
+  const first = await addAccount(primary, "profile-one");
+  const second = await addAccount(primary, "profile-two");
+  const root = getPrivateStatePaths(follower.context).root;
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  async function writeUsage(id: string, total: number) {
+    const dir = path.join(followerHome(root, id), "sessions");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      path.join(dir, "same.jsonl"),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(Date.now() - 1000).toISOString(),
+        payload: {
+          type: "token_count",
+          rate_limits: { primary: { resets_at: reset, window_minutes: 300 } },
+          info: { last_token_usage: { input_tokens: total, output_tokens: 0, total_tokens: total } }
+        }
+      }) + "\n"
+    );
+  }
+  await writeUsage(first, 100);
+  await writeUsage(second, 50);
+  await primary.service.startCredentialSyncWithPeer([first, second], follower.id);
+  const read = async () => {
+    await follower.service.poll();
+    await primary.service.poll();
+    return Object.fromEntries(
+      (primary.service.getDashboardView().accountUsageSources ?? []).map((source) => [
+        source.accountId,
+        source.lifetimeTokenUsage?.totalTokens
+      ])
+    );
+  };
+  await expect.poll(read, { timeout: 5000 }).toEqual({ [first]: 100, [second]: 50 });
+  await writeUsage(first, 125);
+  await primary.service.refreshRemoteAccountUsage(first);
+  await expect.poll(read, { timeout: 5000 }).toEqual({ [first]: 125, [second]: 50 });
+}, 15000);
