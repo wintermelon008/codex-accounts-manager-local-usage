@@ -42,6 +42,9 @@ export async function dispatchDashboardClientMessage(
     case "dashboard:clearCodexAppPath":
       await handlers.onClearCodexAppPath();
       return;
+    case "dashboard:shareIdeThread":
+      await vscode.commands.executeCommand("codexAccounts.shareIdeThread");
+      return;
     case "dashboard:openSettingsJson":
       await handlers.onOpenSettingsJson();
       return;

@@ -51,7 +51,9 @@ for (const name of ["ide-home", "a".repeat(64), "b".repeat(64)]) {
   assert.equal(output.home, home);
   assert.equal(output.manager, undefined);
   assert.equal(output.key, name === "ide-home" ? "test-only" : undefined);
-  assert.deepEqual(output.args, ["app-server", "中文 空格 &", "-c", 'shell_environment_policy.exclude=["CODEX_HOME"]']);
+  const expected = ["app-server", "中文 空格 &", "-c", 'shell_environment_policy.exclude=["CODEX_HOME"]'];
+  if (name !== "ide-home") expected.push("-c", 'cli_auth_credentials_store="file"');
+  assert.deepEqual(output.args, expected);
 }
 console.log(
   "Verified packaged x64 launcher, personal profile, two isolated followers, argument and exit code forwarding"

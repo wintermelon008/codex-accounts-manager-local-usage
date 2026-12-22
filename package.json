@@ -1,8 +1,8 @@
 {
   "name": "codex-account-manager",
-  "displayName": "0.1.22",
+  "displayName": "0.1.22-l1",
   "description": "Manage Codex accounts in VS Code, isolate local profiles, and monitor quota and shared usage.",
-  "version": "0.1.22",
+  "version": "0.1.22-l1",
   "publisher": "wintermelon",
   "icon": "media/accounts.png",
   "license": "MIT",
@@ -24,6 +24,12 @@
     "configuration": {
       "title": "Codex Accounts",
       "properties": {
+        "codexAccounts.accountIsolationEnabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "markdownDescription": "账号级环境隔离。开启后，每个从账号单独使用一个 VS Code 环境。关闭时所有账号共用插件环境。两种模式均与 ChatGPT 桌面端分开。切换后请重载本机窗口。"
+        },
         "codexAccounts.codexAppRestartMode": {
           "type": "string",
           "enum": [
@@ -402,6 +408,10 @@
       }
     },
     "commands": [
+      {
+        "command": "codexAccounts.shareIdeThread",
+        "title": "Codex Accounts: 分享单条对话到其他账号环境"
+      },
       {
         "command": "codexAccounts.migrateIdeHistory",
         "title": "Codex Accounts: 迁移本机 VS Code 历史会话"

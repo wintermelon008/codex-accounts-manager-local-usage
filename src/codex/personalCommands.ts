@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { selectedIdeHome } from "./ideCli";
+import { activeIdeHome } from "./followerHome";
 import { syncPersonalAssets } from "./personalAssets";
 
 type Preview = { count: number; skipped: number; stale: number; fingerprint: string; backup?: string };
@@ -14,7 +15,7 @@ export async function installPersonalCommands(context: vscode.ExtensionContext, 
     return (
       !vscode.env.remoteName &&
       !cli &&
-      selectedIdeHome(root) === personal &&
+      selectedIdeHome(root) && activeIdeHome() === personal &&
       !vscode.workspace.getConfiguration("chatgpt").get<boolean>("runCodexInWindowsSubsystemForLinux")
     );
   }
@@ -81,7 +82,7 @@ export async function installPersonalCommands(context: vscode.ExtensionContext, 
   ] as const) {
     context.subscriptions.push(
       vscode.commands.registerCommand("codexAccounts." + name, async () => {
-        if (!available()) return vscode.window.showWarningMessage("请在本机个人账号窗口使用此命令。");
+        if (!available()) return vscode.window.showWarningMessage("请在本机共用环境或个人账号环境使用此命令。");
         if (busy) return vscode.window.showInformationMessage("正在处理个人配置，请稍后重试。");
         busy = true;
         try {

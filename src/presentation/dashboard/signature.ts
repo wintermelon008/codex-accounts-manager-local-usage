@@ -127,6 +127,8 @@ export function buildDashboardStateSignature(state: DashboardState): string {
     state.panelTitle,
     state.brandSub,
     state.settings.dashboardTheme,
+    state.settings.accountIsolationEnabled ? "1" : "0",
+    state.settings.localIdeProfilesAvailable ? "1" : "0",
     state.settings.advancedAppearanceEnabled ? "1" : "0",
     state.settings.displayLanguage,
     state.settings.localUsageDefaultRange,

@@ -5291,7 +5291,7 @@ html[data-theme="auto"] body.vscode-light .settings-inline-toggle-thumb {
 }
 .local-usage-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 410px), 1fr));
   gap: 10px;
   margin-top: 10px;
 }
@@ -5318,6 +5318,7 @@ html[data-theme="auto"] body.vscode-light .settings-inline-toggle-thumb {
 }
 .local-usage-panel-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -5326,6 +5327,8 @@ html[data-theme="auto"] body.vscode-light .settings-inline-toggle-thumb {
 }
 .local-usage-range {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   flex: 0 0 auto;
   overflow: hidden;
   border: 1px solid var(--border-default);
@@ -5392,10 +5395,11 @@ html[data-theme="auto"] body.vscode-light .settings-inline-toggle-thumb {
 .local-usage-chart-column::after {
   content: attr(data-tooltip);
   position: absolute;
-  bottom: calc(100% - 2px);
-  left: 50%;
+  top: 0;
+  left: var(--usage-anchor);
   z-index: 3;
-  max-width: min(240px, calc(100vw - 32px));
+  width: max-content;
+  max-width: min(240px, calc(100vw - 64px));
   padding: 7px 9px;
   border: 1px solid var(--border-accent);
   border-radius: 7px;
@@ -5407,15 +5411,16 @@ html[data-theme="auto"] body.vscode-light .settings-inline-toggle-thumb {
   opacity: 0;
   pointer-events: none;
   text-align: center;
-  transform: translate(-50%, 4px);
+  transform: translate(calc(0% - var(--usage-anchor)), 4px);
   transition: opacity 80ms ease, transform 80ms ease, visibility 0s linear 60ms;
   visibility: hidden;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .local-usage-chart-column:hover::after,
 .local-usage-chart-column:focus-visible::after {
   opacity: 1;
-  transform: translate(-50%, 0);
+  transform: translate(calc(0% - var(--usage-anchor)), 0);
   transition-delay: 0s;
   visibility: visible;
 }
@@ -7286,4 +7291,39 @@ html[data-theme="auto"] body.vscode-light {
   .advanced-solar-orbit-spin {
     animation: none;
   }
+}
+
+.account-isolation .settings-block-head {
+  min-width: 0;
+}
+.account-isolation .share-ide-thread,
+.account-isolation .settings-inline-toggle {
+  position: relative;
+}
+.account-isolation .share-ide-thread {
+  flex: none;
+  white-space: normal;
+}
+.thread-share-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.thread-share-status {
+  flex: 1 1 210px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.thread-share-status[role="alert"] {
+  color: var(--vscode-errorForeground, var(--text-primary));
+}
+.account-isolation .share-ide-thread::after,
+.account-isolation .settings-inline-toggle::after {
+  content: "";
+  position: absolute;
+  inset: -8px 0;
 }

@@ -41,6 +41,9 @@ export class ExtensionSettingsStore {
       sharedUsageSyncIntervalMinutes: normalizeSharedUsageSyncIntervalMinutes(
         config.get<number>("sharedUsageSyncIntervalMinutes", 10)
       ),
+      accountIsolationEnabled: config.get<boolean>("accountIsolationEnabled", false),
+      localIdeProfilesAvailable: !vscode.env.remoteName &&
+        !vscode.workspace.getConfiguration("chatgpt").get<boolean>("runCodexInWindowsSubsystemForLinux", false),
       codexAppRestartEnabled: config.get<boolean>("codexAppRestartEnabled", false),
       codexAppRestartMode: config.get<"auto" | "manual">("codexAppRestartMode") ?? "manual",
       backgroundTokenRefreshEnabled: config.get<boolean>("backgroundTokenRefreshEnabled", true),

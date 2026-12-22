@@ -1,4 +1,4 @@
-import { activeFollowerHome, followerHome, isFollower, selectFollowerHome, writeFollowerAuth } from "../codex/followerHome";
+import { activeIdeHome, activeFollowerHome, followerHome, isFollower, selectFollowerHome, persistFollowerAuth } from "../codex/followerHome";
 /**
  * 账号存储仓库
  *
@@ -1352,17 +1352,7 @@ export class AccountsRepository {
   private async persistActiveTokens(account: CodexAccountRecord, tokens: CodexTokens, select = false): Promise<void> {
     if (isFollower(account)) {
       const home = followerHome(this.privateStatePaths.root, account.id);
-      if (select || activeFollowerHome() === home) {
-        await writeFollowerAuth(home, tokens);
-        if (select) {
-          try {
-            await selectFollowerHome(home);
-          } catch (error) {
-            if (activeFollowerHome() !== home) await fs.rm(path.join(home, "auth.json"), { force: true });
-            throw error;
-          }
-        }
-      }
+      await persistFollowerAuth(home, tokens, select);
       return;
     }
     if (select) await selectFollowerHome();
@@ -2224,7 +2214,7 @@ export class AccountsRepository {
   async openCodexHome(): Promise<void> {
     const vscode = await import("vscode");
     const { getCodexHome } = await import("../codex/authFile");
-    const codexHome = activeFollowerHome() ?? getCodexHome();
+    const codexHome = activeIdeHome() ?? getCodexHome();
 
     await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(path.join(codexHome, "auth.json")));
   }

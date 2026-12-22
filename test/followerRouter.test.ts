@@ -2,9 +2,12 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { parse } from "smol-toml";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   activeFollowerHome,
+  activeIdeHome,
+  persistFollowerAuth,
   followerHome,
   registerFollowerRouter,
   selectFollowerHome,
@@ -106,7 +109,14 @@ it.runIf(process.platform === "win32" && process.arch === "x64")(
     expect(run()).toEqual({
       home,
       key: undefined,
-      args: ["app-server", "参数 一", "-c", expect.stringContaining("CODEX_HOME")]
+      args: [
+        "app-server",
+        "参数 一",
+        "-c",
+        expect.stringContaining("CODEX_HOME"),
+        "-c",
+        'cli_auth_credentials_store="file"'
+      ]
     });
     await selectFollowerHome();
     expect(run().home).toBe(path.join(root, "ide-home"));
@@ -237,3 +247,160 @@ it("does not initialize a local selector on a remote host", () => {
     env.remoteName = before;
   }
 });
+
+it.skipIf(process.platform === "win32")(
+  "uses one IDE home by default and changes only the selected login on isolation toggles",
+  async () => {
+    const desktop = getAuthJsonPath();
+    await fs.writeFile(desktop, "desktop-only");
+    const { root, context, cli } = await localFixture();
+    const common = path.join(root, "ide-home");
+    const a = followerHome(root, "a");
+    const b = followerHome(root, "b");
+    const tokens = { accessToken: "a.e30.sig", idToken: "id.e30.sig", refreshToken: "never-copy" };
+    const other = { ...tokens, accessToken: "b.e30.sig" };
+    let isolated = false;
+    const config = vi.mocked(vscode.workspace.getConfiguration).getMockImplementation()!;
+    vi.mocked(vscode.workspace.getConfiguration).mockImplementation((section) =>
+      section === "codexAccounts"
+        ? ({
+            get: (key: string) => key === "accountIsolationEnabled" && isolated
+          } as unknown as vscode.WorkspaceConfiguration)
+        : config(section)
+    );
+    installFollowerRouter(context, root);
+    await selectFollowerHome();
+    await fs.writeFile(path.join(common, "auth.json"), "personal");
+    await fs.mkdir(a, { recursive: true });
+    await fs.writeFile(path.join(a, "old-chat"), "old");
+    await persistFollowerAuth(a, tokens, true);
+    expect(activeFollowerHome()).toBe(a);
+    expect(activeIdeHome()).toBe(common);
+    expect(execFileSync(cli, { encoding: "utf8" })).toBe(common);
+    expect((await readAuthFile())?.tokens?.refresh_token).toBe("");
+    await persistFollowerAuth(b, other, true);
+    await persistFollowerAuth(a, tokens, false);
+    expect((await readAuthFile())?.tokens?.access_token).toBe(other.accessToken);
+    installFollowerRouter(context, root);
+    await selectFollowerHome(activeFollowerHome());
+    expect(activeIdeHome()).toBe(common);
+    isolated = true;
+    await persistFollowerAuth(b, other, true);
+    expect(activeIdeHome()).toBe(b);
+    expect(execFileSync(cli, { encoding: "utf8" })).toBe(b);
+    await expect(fs.stat(path.join(common, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    isolated = false;
+    await persistFollowerAuth(b, other, true);
+    expect(getAuthJsonPath()).toBe(path.join(common, "auth.json"));
+    await expect(fs.stat(path.join(b, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await selectFollowerHome();
+    expect(activeFollowerHome()).toBeUndefined();
+    await expect(fs.stat(path.join(common, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(path.join(a, "old-chat"), "utf8")).toBe("old");
+    expect(await fs.readFile(desktop, "utf8")).toBe("desktop-only");
+  }
+);
+
+it.skipIf(process.platform === "win32")(
+  "keeps the personal HTTP provider on shared follower resume without running the personal shim",
+  async () => {
+    const { root, context, cli } = await localFixture();
+    const common = path.join(root, "ide-home");
+    const profile = followerHome(root, "shared");
+    const shim = path.join(root, "hot-switch-runtime", "codex-app-server-shim");
+    await fs.mkdir(path.dirname(shim));
+    await fs.writeFile(shim, '#!/bin/sh\nprintf "%s" "personal shim"', { mode: 0o700 });
+    await fs.writeFile(cli, '#!/bin/sh\nprintf "%s\\n" "$CODEX_HOME" "$@"', { mode: 0o700 });
+    const configure = async (realCliPath: string, forceHttpTransport = true) => {
+      await fs.writeFile(
+        shim + ".json",
+        JSON.stringify({
+          realCliPath,
+          codexHome: common,
+          forceHttpTransport,
+          gateway: { baseUrl: "https://example.invalid", model: "personal-only" }
+        })
+      );
+    };
+    await configure(cli + ".codex-accounts-manager-original");
+    const run = (...args: string[]) => execFileSync(cli, args, { encoding: "utf8" }).trimEnd().split("\n");
+    const readConfig = () => {
+      const [home, command, option, ...args] = run("app-server", "--stdio");
+      expect([home, command, option]).toEqual([common, "app-server", "--stdio"]);
+      expect(args.filter((_, i) => i % 2 === 0).every((arg) => arg === "-c")).toBe(true);
+      return parse(args.filter((_, i) => i % 2 === 1).join("\n"));
+    };
+    installFollowerRouter(context, root);
+    await selectFollowerHome();
+    expect(run("app-server")).toEqual(["personal shim"]);
+    await persistFollowerAuth(profile, { idToken: "id", accessToken: "access" }, true);
+    const provider = { name: "OpenAI", wire_api: "responses", requires_openai_auth: true, supports_websockets: false };
+    const config = readConfig();
+    expect(config["model_provider"]).toBe("codex-accounts-seamless-http");
+    expect(config["model_providers"]).toEqual({
+      "codex-accounts-seamless-http": provider,
+      "codex-accounts-gateway": provider
+    });
+    expect(config["cli_auth_credentials_store"]).toBe("file");
+    expect(config["model"]).toBeUndefined();
+    expect(run("--version")).toEqual([common, "--version"]);
+    // Re-activation may see a previous official extension path before the
+    // personal account has had a chance to upgrade the runtime.
+    await configure(path.join(root, "old-extension", "codex"));
+    installFollowerRouter(context, root);
+    await selectFollowerHome(activeFollowerHome());
+    expect(readConfig()).toEqual(config);
+    await configure(cli + ".codex-accounts-manager-original", false);
+    await selectFollowerHome(profile);
+    expect(readConfig()["model_provider"]).toBeUndefined();
+    // Never restore the personal shim for a follower, even in the same home.
+    await configure(cli + ".codex-accounts-manager-original");
+    await selectFollowerHome(profile);
+    expect(readConfig()).toEqual(config);
+    await selectFollowerHome();
+    expect(run("app-server")).toEqual(["personal shim"]);
+    await expect(fs.stat(path.join(common, "config.toml"))).rejects.toMatchObject({ code: "ENOENT" });
+  }
+);
+
+it.skipIf(process.platform === "win32")(
+  "keeps native defaults and registers the historical provider without leaking the shared selection into isolation",
+  async () => {
+    const { root, context, cli } = await localFixture();
+    const profile = followerHome(root, "isolated");
+    const common = path.join(root, "ide-home");
+    await fs.writeFile(cli, '#!/bin/sh\nprintf "%s\\n" "$@"', { mode: 0o700 });
+    const args = () => execFileSync(cli, ["app-server"], { encoding: "utf8" }).trimEnd().split("\n");
+    installFollowerRouter(context, root);
+    await selectFollowerHome();
+    expect(args().some((flag) => flag.startsWith("model_provider="))).toBe(false);
+    const runtime = path.join(root, "hot-switch-runtime");
+    await fs.mkdir(runtime);
+    await fs.writeFile(
+      path.join(runtime, "codex-app-server-shim.json"),
+      JSON.stringify({ codexHome: common, forceHttpTransport: true })
+    );
+    await writeFollowerAuth(profile, { idToken: "id", accessToken: "access" });
+    await selectFollowerHome(profile);
+    expect(activeIdeHome()).toBe(profile);
+    expect(args()).toContainEqual(expect.stringContaining("model_providers.codex-accounts-seamless-http="));
+    expect(args().some((flag) => flag.startsWith("model_provider="))).toBe(false);
+  }
+);
+
+it.skipIf(process.platform === "win32")(
+  "restores the existing IDE login if installing a shared profile fails",
+  async () => {
+    const { root, context, cli } = await localFixture();
+    installFollowerRouter(context, root);
+    const common = path.join(root, "ide-home");
+    await fs.mkdir(common);
+    await fs.writeFile(path.join(common, "auth.json"), "personal");
+    await fs.rename(cli, cli + ".foreign");
+    await fs.symlink(cli + ".foreign", cli);
+    await expect(
+      persistFollowerAuth(followerHome(root, "a"), { idToken: "a", accessToken: "b" }, true)
+    ).rejects.toThrow("symbolic link");
+    expect(await fs.readFile(path.join(common, "auth.json"), "utf8")).toBe("personal");
+  }
+);

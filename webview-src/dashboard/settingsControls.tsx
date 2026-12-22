@@ -174,7 +174,7 @@ export function SettingsToggleBlock(props: {
           <div class="settings-block-title">{props.title}</div>
           {props.sub ? <div class="settings-block-sub">{props.sub}</div> : null}
         </div>
-        <button class={`settings-inline-toggle ${props.enabled ? "active" : ""}`} type="button" aria-pressed={props.enabled} onClick={() => props.onToggle(!props.enabled)}>
+        <button aria-label={props.title} class={`settings-inline-toggle ${props.enabled ? "active" : ""}`} type="button" aria-pressed={props.enabled} onClick={() => props.onToggle(!props.enabled)}>
           <span class="settings-inline-toggle-track">
             <span class="settings-inline-toggle-thumb"></span>
           </span>

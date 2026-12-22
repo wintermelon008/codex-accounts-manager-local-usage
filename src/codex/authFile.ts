@@ -1,5 +1,5 @@
 import { extractClaims } from "../utils/jwt";
-import { activeFollowerHome, personalIdeHome } from "../codex/followerHome";
+import { activeIdeHome, activeFollowerHome, personalIdeHome } from "../codex/followerHome";
 /**
  * Codex 认证文件操作模块
  *
@@ -42,7 +42,7 @@ export function getCodexHome(): string {
  * 获取 auth.json 文件路径
  */
 export function getAuthJsonPath(): string {
-  return path.join(activeFollowerHome() ?? getCodexHome(), "auth.json");
+  return path.join(activeIdeHome() ?? getCodexHome(), "auth.json");
 }
 
 /**

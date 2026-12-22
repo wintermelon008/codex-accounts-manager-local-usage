@@ -1,11 +1,13 @@
-import { followerHome, registerFollowerRouter } from "../src/codex/followerHome";
-import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { followerHome, registerFollowerRouter, SHARED_HOME_MARKER } from "../src/codex/followerHome";
+import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { deriveLocalUsageRange, estimateStandardApiCost } from "../webview-src/dashboard/localUsageInsights";
 import type { DashboardLocalUsageViewModel } from "../src/domain/dashboard/types";
 import {
   ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME,
+  LOCAL_USAGE_CACHE_FILE_NAME,
   LOCAL_USAGE_CACHE_TTL_MS,
   LOCAL_USAGE_SCAN_LEASE_FILE_NAME,
   LocalUsageAnalyticsService,
@@ -1299,7 +1301,7 @@ describe("LocalUsageAnalyticsService", () => {
       windowsByAccount: { account: [expect.objectContaining({ totalTokens: 42 })] }
     });
     expect(scanner).toHaveBeenCalledWith(expect.objectContaining({ periodDays: 4 }));
-    await expect(readFile(path.join(root, "local-usage-analytics-v9.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(path.join(root, LOCAL_USAGE_CACHE_FILE_NAME))).rejects.toMatchObject({ code: "ENOENT" });
     await expect(service.getSnapshots()).resolves.toMatchObject({
       localUsage: { status: "loading" },
       accountTokenUsage: { status: "ready", calculatedAt: NOW }
@@ -1387,7 +1389,7 @@ describe("LocalUsageAnalyticsService", () => {
     const firstCached = await service.getSnapshot();
     expect(firstCached.total.totalTokens).toBe(100);
     expect(scanner).toHaveBeenCalledTimes(1);
-    await expect(readFile(path.join(storagePath, "local-usage-analytics-v9.json"), "utf8")).resolves.toContain(
+    await expect(readFile(path.join(storagePath, LOCAL_USAGE_CACHE_FILE_NAME), "utf8")).resolves.toContain(
       '"totalTokens":100'
     );
 
@@ -1667,7 +1669,7 @@ describe("LocalUsageAnalyticsService", () => {
     await service.getSnapshot(refreshed.resolve);
     await refreshed.promise;
 
-    const persisted = await readFile(path.join(storagePath, "local-usage-analytics-v9.json"), "utf8");
+    const persisted = await readFile(path.join(storagePath, LOCAL_USAGE_CACHE_FILE_NAME), "utf8");
     expect(persisted).toContain('"totalTokens":13');
     expect(persisted).not.toContain(secretMessage);
     expect(persisted).not.toContain(secretAccountId);
@@ -1866,7 +1868,7 @@ function cumulativeTokenCountEvent(
   };
 }
 
-it("counts each registered follower once across switches without mixing the selected local chart", async () => {
+it("counts each registered follower once and sums all local history across account switches", async () => {
   const root = await createTempDirectory();
   const personal = path.join(root, "ide-home");
   const a = followerHome(root, "a");
@@ -1887,6 +1889,7 @@ it("counts each registered follower once across switches without mixing the sele
   const write = (home: string, totalTokens: number, archived = false) =>
     writeSession(path.join(home, archived ? "archived_sessions" : "sessions"), "same.jsonl", [
       { type: "session_meta", payload: { id: "reused-id" } },
+      { type: "turn_context", payload: { model: home === personal ? "gpt-5.5" : "gpt-5.6-sol" } },
       cumulativeTokenCountEvent(
         "2026-07-14T01:00:00.000Z",
         { inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens },
@@ -1907,7 +1910,21 @@ it("counts each registered follower once across switches without mixing the sele
   ]);
   for (const home of [a, b, undefined]) {
     current = home;
-    const usage = await service.refreshAccountTokenUsage(1000);
+    await service.refreshNow();
+    const { localUsage, accountTokenUsage: usage } = await service.getSnapshots();
+    expect(localUsage.sourceFileCount).toBe(4);
+    expect(localUsage.eventCount).toBe(4);
+    expect(localUsage.total.totalTokens).toBe(1350);
+    for (const range of ["24h", "3d", "7d", "14d", "7w", "7m"] as const) {
+      const view = deriveLocalUsageRange(localUsage, range);
+      expect(view.total.totalTokens).toBe(1350);
+      expect(view.eventCount).toBe(4);
+      expect(view.byModel).toEqual([
+        expect.objectContaining({ model: "gpt-5.6-sol", totalTokens: 850 }),
+        expect.objectContaining({ model: "gpt-5.5", totalTokens: 500 })
+      ]);
+      expect(estimateStandardApiCost(view.byModel).pricedTokens).toBe(1350);
+    }
     expect(Object.keys(usage.windowsByAccount).sort()).toEqual(["a", "b"]);
     for (const [id, total] of [
       ["a", 100],
@@ -1918,12 +1935,155 @@ it("counts each registered follower once across switches without mixing the sele
     }
   }
   current = b;
+  await writeFile(path.join(b, SHARED_HOME_MARKER), "");
   await service.refreshNow();
-  expect((await service.getSnapshot()).total.totalTokens).toBe(50);
+  expect((await service.getSnapshot()).total.totalTokens).toBe(1350);
   await write(a, 125);
   const updated = await service.refreshAccountTokenUsage(1000);
   expect(updated.lifetimeByAccount?.["a"]?.totalTokens).toBe(125);
   expect(updated.lifetimeByAccount?.["b"]?.totalTokens).toBe(50);
   accounts.pop();
   expect(Object.keys((await service.refreshAccountTokenUsage(1000)).windowsByAccount)).toEqual(["a"]);
+  await service.refreshNow();
+  expect((await service.getSnapshot()).total.totalTokens).toBe(1375);
+});
+
+it("charges continued shared turns to the login at that time and ignores synchronized lines", async () => {
+  const root = await createTempDirectory();
+  const personal = path.join(root, "ide-home");
+  const a = followerHome(root, "a"),
+    b = followerHome(root, "b");
+  const event = (timestamp: number, n: number) =>
+    cumulativeTokenCountEvent(
+      new Date(timestamp).toISOString(),
+      { inputTokens: n, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: n },
+      undefined,
+      { primary: { resets_at: 1800000000, window_minutes: 300 } }
+    );
+  const rows = [
+    { type: "session_meta", payload: { id: "chat" } },
+    event(NOW - 3000, 10),
+    event(NOW - 2000, 30),
+    event(NOW - 1000, 60)
+  ];
+  await writeSession(path.join(personal, "sessions"), "chat.jsonl", rows);
+  await writeSession(path.join(b, "sessions"), "chat.jsonl", rows);
+  await writeFile(
+    path.join(root, "ide-usage-windows.json"),
+    JSON.stringify([
+      { at: NOW - 4000, profile: path.basename(a) },
+      { at: NOW - 2500, profile: path.basename(b) },
+      { at: NOW - 1500 }
+    ])
+  );
+  await writeFile(
+    path.join(root, "ide-thread-shares.json"),
+    JSON.stringify({
+      ignored: [
+        { id: "chat", profile: path.basename(b), start: 1, end: 3 },
+        { id: "chat", profile: "personal", start: 4, end: 4 }
+      ]
+    })
+  );
+  for (const home of [personal, b]) {
+    const result = await scanLocalUsageAndAccountTokenUsage({
+      sessionsPath: path.join(home, "sessions"),
+      profileRoot: root,
+      usageAttributionDirectory: path.join(root, "usage"),
+      followerProfiles: new Map([
+        ["a", a],
+        ["b", b]
+      ]),
+      now: NOW,
+      timeZone: TIME_ZONE,
+      periodDays: 4
+    });
+    const direct = await scanLocalUsageSessions({
+      sessionsPath: path.join(home, "sessions"),
+      now: NOW,
+      timeZone: TIME_ZONE,
+      periodDays: 4
+    });
+    expect(direct.total.totalTokens).toBe(60);
+    expect(result.localUsage.total.totalTokens).toBe(60);
+    expect(result.localUsage.eventCount).toBe(3);
+    expect(result.accountTokenUsage.windowsByAccount["a"]?.[0]?.totalTokens).toBe(10);
+    expect(result.accountTokenUsage.windowsByAccount["b"]?.[0]?.totalTokens).toBe(50);
+  }
+});
+
+it("sums retained IDE profiles without an account list and never follows a profile link into desktop history", async () => {
+  const root = await createTempDirectory();
+  const desktop = path.join(root, "desktop");
+  const ide = path.join(root, "ide-home");
+  const old = followerHome(root, "previous");
+  const now = new Date(NOW - 1000).toISOString();
+  const record = async (home: string, n: number) =>
+    writeSession(path.join(home, "sessions"), "rollout.jsonl", [tokenCountEvent(now, n)]);
+  await record(desktop, 9999);
+  await record(ide, 20);
+  await record(old, 42);
+  await record(path.join(root, "follower-homes", "backup"), 9999);
+  await symlink(desktop, followerHome(root, "linked"), "junction");
+  await symlink(path.join(desktop, "sessions"), path.join(old, "archived_sessions"), "junction");
+  vi.stubEnv("CODEX_HOME", desktop);
+  try {
+    const service = new LocalUsageAnalyticsService({
+      globalStoragePath: root,
+      timeZone: TIME_ZONE,
+      now: () => NOW,
+      backgroundRefreshEnabled: false
+    });
+    await service.refreshNow();
+    const { localUsage, accountTokenUsage } = await service.getSnapshots();
+    expect(localUsage.total.totalTokens).toBe(62);
+    expect(localUsage.eventCount).toBe(2);
+    expect(accountTokenUsage.windowsByAccount).toEqual({});
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("replaces a fresh single-profile cache once and rebuilds its longer history from all profiles", async () => {
+  const root = await createTempDirectory();
+  const legacy = path.join(root, "local-usage-analytics-v9.json");
+  const snapshot = readySnapshotWithDailyCoverage(60, NOW);
+  await writeFile(
+    legacy,
+    JSON.stringify({
+      schemaVersion: 9,
+      snapshot,
+      coverage: { dailyStartDate: snapshot.byDay[0]!.date, dailyEndDate: snapshot.byDay.at(-1)!.date }
+    })
+  );
+  const old = new Date(NOW - 40 * 86400000).toISOString();
+  const recent = new Date(NOW - 1000).toISOString();
+  for (const [home, amount] of [
+    [path.join(root, "ide-home"), 10],
+    [followerHome(root, "old"), 20]
+  ] as const) {
+    await writeSession(path.join(home, "sessions"), "same.jsonl", [
+      { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
+      tokenCountEvent(old, amount),
+      tokenCountEvent(recent, 2 * amount)
+    ]);
+  }
+  const combinedScanner = vi.fn(scanLocalUsageAndAccountTokenUsage);
+  const options = {
+    globalStoragePath: root,
+    timeZone: TIME_ZONE,
+    now: () => NOW,
+    combinedScanner,
+    backgroundRefreshEnabled: false,
+    rebuildLegacyCache: true
+  };
+  const dashboard = new LocalUsageAnalyticsService(options);
+  const updated = waitForRefresh();
+  expect((await dashboard.getSnapshot(updated.resolve)).status).toBe("loading");
+  await updated.promise;
+  const aggregate = await new LocalUsageAnalyticsService(options).getSnapshot();
+  expect(deriveLocalUsageRange(aggregate, "24h").total.totalTokens).toBe(60);
+  expect(deriveLocalUsageRange(aggregate, "7m").total.totalTokens).toBe(90);
+  expect(combinedScanner).toHaveBeenCalledOnce();
+  expect(await readFile(legacy, "utf8")).toContain('"schemaVersion":9');
 });

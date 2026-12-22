@@ -30,6 +30,8 @@ describe("handleDashboardSettingUpdate", () => {
     expect(settings.hideWeeklyQuotaThreshold).toBe(4.5);
     expect(settings.unhideWeeklyQuotaThreshold).toBe(87.5);
     expect(settings.advancedAppearanceEnabled).toBe(false);
+    expect(settings.accountIsolationEnabled).toBe(false);
+    expect(settings.localIdeProfilesAvailable).toBe(true);
     expect(settings.autoStartQuotaCountdownEnabled).toBe(false);
     expect(settings.sharedUsageSyncIntervalMinutes).toBe(10);
     expect(isAutoStartQuotaCountdownEnabled()).toBe(false);
@@ -46,6 +48,14 @@ describe("handleDashboardSettingUpdate", () => {
     const fallbackSettings = new ExtensionSettingsStore().getDashboardSettings();
     expect(fallbackSettings.hideWeeklyQuotaThreshold).toBe(DEFAULT_WEEKLY_QUOTA_HIDE_THRESHOLD);
     expect(fallbackSettings.unhideWeeklyQuotaThreshold).toBe(DEFAULT_WEEKLY_QUOTA_UNHIDE_THRESHOLD);
+  });
+
+  it("only accepts a machine-wide boolean for account isolation", async () => {
+    const update = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(vscode.workspace.getConfiguration).mockReturnValue({ update } as never);
+    expect(await handleDashboardSettingUpdate("accountIsolationEnabled", "true")).toBe(false);
+    expect(await handleDashboardSettingUpdate("accountIsolationEnabled", true)).toBe(true);
+    expect(update.mock.calls).toEqual([["accountIsolationEnabled", true, vscode.ConfigurationTarget.Global]]);
   });
 
   it("keeps Fast mode disabled even when the legacy setting is enabled", async () => {

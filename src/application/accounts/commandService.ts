@@ -1,4 +1,4 @@
-import { activeFollowerHome, isFollower } from "../../codex/followerHome";
+import { activeIdeHome, activeFollowerHome, isFollower } from "../../codex/followerHome";
 import * as path from "path";
 import * as vscode from "vscode";
 import { loginWithOAuth } from "../../auth";
@@ -453,7 +453,7 @@ export class AccountsCommandService {
   }
 
   async openCodexHome(): Promise<void> {
-    const codexHome = activeFollowerHome() ?? getCodexHome();
+    const codexHome = activeIdeHome() ?? getCodexHome();
     await vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(path.join(codexHome, "auth.json")));
   }
 

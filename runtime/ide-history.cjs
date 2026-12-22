@@ -214,18 +214,7 @@ function migrate({ desktop, personal, mode, expected, owner }) {
     }
     // Bootstrap empty homes with the installed local schema, never copy other rows.
     for (const a of present.filter((a) => ["s", "h", "m"].includes(a))) {
-      if (one("SELECT 1 FROM d" + a + ".sqlite_master WHERE type='table'")) continue;
-      for (const { sql, type } of all(
-        "SELECT sql,type FROM " +
-          a +
-          ".sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type='table' DESC,type"
-      )) {
-        const prefix = /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER|VIEW) /i;
-        if (!prefix.test(sql)) throw Error("未知数据库结构 " + type);
-        db.exec(sql.replace(prefix, (p) => p + "d" + a + "."));
-      }
-      for (const t of ["_sqlx_migrations", "backfill_state", "rollout_migration_state"])
-        if (table(a, t)) db.exec("INSERT INTO d" + a + "." + t + " SELECT * FROM " + a + "." + t);
+      bootstrapDatabase(a, { one, all, table, db });
     }
     const deletes = [];
     const columns = (a, t) => all("PRAGMA " + a + ".table_info(" + t + ")").map((x) => x.name);
@@ -325,7 +314,21 @@ function migrate({ desktop, personal, mode, expected, owner }) {
     db.close();
   }
 }
-module.exports = { migrate };
+function bootstrapDatabase(a, { one, all, table, db }) {
+  if (one("SELECT 1 FROM d" + a + ".sqlite_master WHERE type='table'")) return;
+  for (const { sql, type } of all(
+    "SELECT sql,type FROM " +
+      a +
+      ".sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type='table' DESC,type"
+  )) {
+    const prefix = /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER|VIEW) /i;
+    if (!prefix.test(sql)) throw Error("未知数据库结构 " + type);
+    db.exec(sql.replace(prefix, (p) => p + "d" + a + "."));
+  }
+  for (const t of ["_sqlx_migrations", "backfill_state", "rollout_migration_state"])
+    if (table(a, t)) db.exec("INSERT INTO d" + a + "." + t + " SELECT * FROM " + a + "." + t);
+}
+module.exports = { migrate, safe, ensure, index, updateIndex, sources, bootstrapDatabase };
 if (parentPort && workerData?.ideHistory) {
   const result = migrate(workerData);
   if (workerData.owner && workerData.mode === "preview" && result.count) {

@@ -186,13 +186,14 @@ function UsageChart(props: {
         style={{ "--local-usage-bar-count": props.rows.length }}
         aria-label={props.title}
       >
-        {props.rows.map((row) => {
+        {props.rows.map((row, index) => {
           const value = formatTokenAndPrice(row.value, row.price, props.showPrice);
           const tooltip = `${row.label}: ${value}`;
           const barHeight = maxValue > 0 && row.value > 0 ? Math.max((row.value / maxValue) * 100, 2) : 0;
           return (
             <div
               class="local-usage-chart-column"
+              style={{ "--usage-anchor": `${(100 * index) / Math.max(1, props.rows.length - 1)}%` }}
               key={row.key}
               data-tooltip={tooltip}
               aria-label={tooltip}

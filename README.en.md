@@ -1,14 +1,21 @@
 # Codex Accounts Manager · Local Build
 
-Local VS Code uses `ide-home` for personal accounts and a separate directory under `follower-homes` for each sync follower. Reload existing windows after installation and when switching profiles. Personal chat migration is manual. Cloud history and remote windows are outside this feature.
+Local VS Code keeps logins and sessions separate from ChatGPT desktop. Account isolation inside VS Code is off by default. Reload existing local windows after installation.
 
 [简体中文](README.md) · English
 
 A VS Code extension for managing multiple Codex accounts: add or import accounts, inspect quota, switch the active `auth.json`, and optionally use local usage analytics, experimental seamless switching, and local integrations.
 
-> This is the independent local build from this repository. This guide describes the `0.1.22` local release build.
+> This is the independent local build from this repository. This guide describes the `0.1.22-l1` stable local release.
 
-Version 0.1.22 separates local IDE sessions from desktop sessions, adds history migration and personal settings sharing, and tracks usage across follower profiles. Windows x64 and Apple Silicon Macs use the same VSIX.
+### Account isolation and conversation sharing
+
+Open Dashboard → Settings → Account switching, or set `codexAccounts.accountIsolationEnabled` in local VS Code user settings.
+
+- By default, personal accounts and followers share conversations, memory and settings in `ide-home`. With isolation on, personal accounts keep this directory and each follower uses its own directory under `follower-homes`. Switching modes leaves existing histories in place. Reload all local Codex windows when prompted.
+- Choose **Share a conversation** or run **Codex Accounts: 分享单条对话到其他账号环境**. Pick the source profile, search by title, project path or ID, then select the destinations. Press Enter or click ✓, then confirm the share. The result appears beside the button in Settings. Older isolated profiles remain available. All accounts using the common profile can see a conversation shared with it.
+- The same thread ID syncs in both directions at startup, when changing profiles and every 15 seconds while running. Continue in one profile at a time. Reopen the thread or reload an existing window to refresh. Divergent edits pause synchronization and preserve both histories. Deselect profiles to stop future updates. Existing messages remain.
+- Only the selected local VS Code conversation is shared. Independent subagents, other conversations, credentials, desktop and cloud history are excluded. Requires VS Code with `node:sqlite`. Remote windows and WSL are outside this feature.
 
 ### Upgrading follower devices
 
@@ -18,7 +25,7 @@ Only local VS Code threads matching the user, account and sharing period are mov
 
 ### Follower usage
 
-Manager scans active and archived sessions for each linked follower and sends each primary only the corresponding usage totals. Switching accounts keeps inactive profiles in the scan. Direct sharing refreshes stale usage in the background at the configured interval (10 minutes by default). Relay scans run every 5 minutes. Manual refresh remains available. Local totals depend on recorded token events with quota windows. Provider quota queries are unchanged.
+Manager attributes usage by isolated directory or shared login interval and excludes synchronized history. Old tasks running between a switch and reload may count toward the new login. Each primary receives only the corresponding usage totals. Switching accounts keeps inactive profiles in the scan. Direct sharing refreshes stale usage in the background at the configured interval (10 minutes by default). Relay scans run every 5 minutes. Manual refresh remains available. Local totals depend on recorded token events with quota windows. Provider quota queries are unchanged.
 
 ### Personal settings and local history
 
@@ -26,14 +33,14 @@ Packaging from source requires Go. The VSIX includes the compiled launcher.
 
 Open the Command Palette in a local personal window and search for `Codex Accounts`. No separate launcher is required.
 
-- **关联个人 Skills 和全局 AGENTS.md** links custom skill directories containing SKILL.md and AGENTS.md from the user's .codex folder at startup or on demand. Edits through links affect both apps. Hidden folders, linked sources and collisions are skipped. Followers use their own directories.
+- **关联个人 Skills 和全局 AGENTS.md** links custom skill directories containing SKILL.md and AGENTS.md from the user's .codex folder at startup or on demand. Edits through links affect both apps. Hidden folders, linked sources and collisions are skipped. Followers use their own directories when isolation is enabled.
 - **迁移本机 VS Code 历史会话** previews local VS Code threads from state_5.sqlite. Choose copy only or move with backup. Quit the desktop app and pause other sessions before moving. This includes subagents, files and local sidebar entries. Threads updated within 15 minutes stay in place. Reload the window and reopen the desktop app afterwards.
 - Requires VS Code with node:sqlite. Protect snapshots under history-backups in Manager storage as they can contain other local chats. For recovery close both apps, save current data and restore the original directory layout without stale WAL files.
 - The native Windows x64 launcher is bundled. Skills use junctions. AGENTS.md uses a file symlink or a same-volume hard link. File replacement may break hard links. Conflicts are preserved. Directory separation does not restrict access by the same OS user or control WSL, remote hosts or cloud history.
 
 ## Start in three minutes
 
-1. Install a `0.1.22` `.vsix` supplied by, or built from, this repository.
+1. Download and install the VSIX for your platform from the [0.1.22-l1 release](https://github.com/wintermelon008/codex-accounts-manager-local-usage/releases/tag/0.1.22-l1).
 2. Run `Codex Accounts: Add Account via OAuth`, or `Codex Accounts: Import Current auth.json`.
 3. Run `Codex Accounts: Show Quota Summary` to refresh quota, switch accounts, and manage backups from the Dashboard.
 
@@ -80,6 +87,8 @@ This is separate from the regular Auto Switch behavior. It updates authenticatio
 
 When **Low-quota switching** is off, low quota, structured `usageLimitExceeded`, explicit usage-limit exhaustion prompts, and exhaustion batches cannot start a new automatic switch; quota-band switching remains independent. **After exhaustion** waits within one band until every conversation in the active batch actually stops for quota exhaustion, for up to 6 hours. For `Selected model is at capacity. Please try a different model.`, the runtime waits a random 5–8 seconds per thread and sends `Continue.`; a seamless account switch claims any still-waiting capacity recovery first. Auto-continuation can still repeat non-idempotent external effects. See [the seamless-switch guide](docs/HOT_SWITCH.md) for full rules.
 
+Local Codex Usage combines sessions from the common VS Code profile and every local follower profile, including archived sessions and history retained after unpairing. Account switches, account filters and isolation settings leave the total unchanged. Shared conversations count each original event once. The dashboard rebuilds an existing single-profile cache on first open. Account cards and usage sent to each primary remain account-specific.
+
 The local usage panel shows at most eight rows: `24h` uses eight 3-hour buckets, `3d` merges four 3-hour buckets into each of six half-day buckets, and `7d`, `14d`, `7w`, and `7m` use seven daily, grouped-daily, weekly, or calendar-month buckets. The Settings overlay supports multiple enabled categories; clearing all categories falls back to `24h`. Range changes project cached data locally and do not rescan sessions.
 
 ## Optional local integrations
@@ -93,9 +102,9 @@ The local usage panel shows at most eight rows: `24h` uses eight 3-hour buckets,
 
 ### Use the local build
 
-On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.22-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
+On Linux, use the architecture-specific VSIX, such as `codex-account-manager-0.1.22-l1-linux-x64.vsix`. Manager installs or upgrades the user service when the updated extension activates. With Remote-SSH, install it on the host that runs Codex and stores the accounts. See [Background service](docs/MANAGER_DAEMON.md).
 
-Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.22` for the current local release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
+Obtain `codex-account-manager-<version>.vsix` from this repository (`0.1.22-l1` for the current stable release), then use **Extensions: Install from VSIX…** in the target VS Code window, or run:
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

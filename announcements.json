@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-codex-accounts-0-1-22-profiles",
+      "id": "ann-2026-12-22-codex-accounts-0-1-22-l1-thread-sharing",
       "type": "feature",
       "priority": 700,
-      "releaseVersion": "0.1.22",
-      "title": "Local profiles and shared usage",
-      "summary": "Keep desktop and VS Code sessions separate and track usage across follower accounts.",
-      "content": "Quit the desktop app before upgrading. Manager removes legacy shared logins and keeps existing pairings. Reload VS Code after installation or profile changes. Use the Command Palette to preview and migrate local IDE history. Personal profiles link custom skills and AGENTS.md. Each follower keeps separate settings. The VSIX supports Windows x64 and Apple Silicon Macs.",
+      "releaseVersion": "0.1.22-l1",
+      "title": "Profiles and chat sharing",
+      "summary": "VS Code accounts share one profile by default. Local usage includes every profile.",
+      "content": "Under Settings → Account switching, enable account isolation to give each follower its own profile. Select Share a conversation to sync one thread across local profiles. You can continue existing chats after switching accounts. Local usage includes all accounts and counts shared messages once. ChatGPT desktop sessions stay separate. Reload your VS Code windows after updating.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": false,
       "pinned": true,
-      "createdAt": "2026-12-17T00:00:00Z",
+      "createdAt": "2026-12-22T00:00:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "本机会话隔离与多从账号用量统计",
-          "summary": "插件与桌面端分开保存会话。切换账号后，Manager 继续统计其他从账号的用量。",
-          "content": "升级前请完全退出桌面端。Manager 会清理旧版共享登录并保留原配对。安装或跨目录切换后请重载 VS Code。旧会话可在命令面板搜索“迁移本机”后预览和迁移。个人插件自动关联自定义 Skills 和全局 AGENTS.md，从账号保持独立。Windows x64 和 Apple Silicon Mac 使用同一安装包。"
+          "title": "账号隔离与对话分享",
+          "summary": "VS Code 账号默认共用环境。本机用量始终合计所有账号。",
+          "content": "在设置 → 账号切换中开启账号级环境隔离，每个从账号即可使用原独立环境。通过“分享单条对话”可在指定环境间双向同步后续消息。切到从账号后可继续旧对话。本机用量始终合计所有账号，分享的消息只计一次。ChatGPT 桌面端仍保持独立。更新后请重载本机 VS Code 窗口。"
         }
       }
     }

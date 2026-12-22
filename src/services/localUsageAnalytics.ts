@@ -1,6 +1,7 @@
-import { activeFollowerHome, followerHome, isFollower, personalIdeHome } from "../codex/followerHome";
+import { followerHome, isFollower, personalIdeHome } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
-import { createReadStream, promises as fs } from "node:fs";
+import { isFollowerDirectory } from "../codex/ideCli";
+import { createReadStream, existsSync, promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
@@ -27,12 +28,16 @@ export const LOCAL_USAGE_SCAN_LEASE_MS = 60 * 1000;
 export const ACCOUNT_TOKEN_USAGE_RETENTION_DAYS = 31;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-export const LOCAL_USAGE_CACHE_FILE_NAME = "local-usage-analytics-v9.json";
+// v9 mixed daily rows from whichever profile happened to be selected during
+// each scan. Rebuild those ranges from the logs, including on a warm upgrade.
+const PREVIOUS_LOCAL_USAGE_CACHE = "local-usage-analytics-v9.json";
+const CACHE_SCHEMA_VERSION = 10;
+export const LOCAL_USAGE_CACHE_FILE_NAME = `local-usage-analytics-v${CACHE_SCHEMA_VERSION}.json`;
 const ARCHIVED_SESSIONS_DIRECTORY_NAME = "archived_sessions";
 export const ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME = "account-token-usage-v4.json";
 export const ACCOUNT_USAGE_ATTRIBUTION_DIRECTORY_NAME = "account-usage-attribution";
-export const LOCAL_USAGE_SCAN_LEASE_FILE_NAME = `${LOCAL_USAGE_CACHE_FILE_NAME}.scan-lease`;
-const CACHE_SCHEMA_VERSION = 9;
+// Older windows still write the same account-window file during an upgrade.
+export const LOCAL_USAGE_SCAN_LEASE_FILE_NAME = `${PREVIOUS_LOCAL_USAGE_CACHE}.scan-lease`;
 const ACCOUNT_TOKEN_USAGE_CACHE_SCHEMA_VERSION = 5;
 const LEGACY_ACCOUNT_TOKEN_USAGE_CACHE_SCHEMA_VERSION = 4;
 const UNKNOWN_MODEL = "unknown";
@@ -116,6 +121,8 @@ export type LocalUsageCombinedScanInput = LocalUsageScanInput & {
   usageAttributionDirectory: string;
   sessionAccounts?: readonly SessionUsageAccount[];
   followerProfiles?: ReadonlyMap<string, string>;
+  profileRoot?: string;
+  accountOnly?: boolean;
 };
 
 type SessionUsageAccount = Pick<CodexAccountRecord, "id" | "userId" | "accountId" | "credentialSync">;
@@ -133,6 +140,7 @@ export type LocalUsageAnalyticsOptions = {
   usageAttributionDirectory?: string;
   listAccounts?: () => Promise<readonly SessionUsageAccount[]>;
   backgroundRefreshEnabled?: boolean;
+  rebuildLegacyCache?: boolean;
   enabledRanges?: DashboardLocalUsageRange[];
 };
 
@@ -261,7 +269,7 @@ export class LocalUsageAnalyticsService {
       throw new Error("The local usage scanner is busy");
     }
     try {
-      const { accountTokenUsage: scanned } = await this.scanUsage(LOCAL_USAGE_SHORT_PERIOD_DAYS);
+      const { accountTokenUsage: scanned } = await this.scanUsage(LOCAL_USAGE_SHORT_PERIOD_DAYS, true);
       if (scanned.status === "loading" || scanned.calculatedAt === undefined) {
         throw new Error("Fresh account usage is unavailable");
       }
@@ -282,7 +290,9 @@ export class LocalUsageAnalyticsService {
     await this.syncSnapshotsFromCache();
 
     if (!this.snapshot) {
-      if (this.backgroundRefreshEnabled) {
+      const upgrading =
+        this.options.rebuildLegacyCache && existsSync(path.join(this.options.globalStoragePath, PREVIOUS_LOCAL_USAGE_CACHE));
+      if (this.backgroundRefreshEnabled || upgrading) {
         void this.startRefresh(onRefreshed);
       }
       const now = this.now();
@@ -435,9 +445,9 @@ export class LocalUsageAnalyticsService {
     }
   }
 
-  private async scanUsage(periodDays: number): Promise<LocalUsageSnapshots> {
-    // Resolve on each refresh. The selected profile and sync membership can
-    // both change during the lifetime of a Dashboard or sharing service.
+  private async scanUsage(periodDays: number, accountOnly = false): Promise<LocalUsageSnapshots> {
+    // Live sync membership determines attribution for account cards and peers.
+    // A local total does not depend on the current login or membership.
     const accounts = (await this.options.listAccounts?.()) ?? [];
     const followerProfiles = new Map<string, string>();
     for (const account of accounts) {
@@ -448,8 +458,10 @@ export class LocalUsageAnalyticsService {
     const sessionAccounts =
       process.platform === "win32" ? accounts.filter((account) => !isFollower(account)) : undefined;
     return this.combinedScanner({
-      sessionsPath: this.options.sessionsPath ?? defaultSessionsPath(),
+      sessionsPath: this.options.sessionsPath ?? defaultSessionsPath(this.options.globalStoragePath),
       followerProfiles,
+      profileRoot: this.options.globalStoragePath,
+      accountOnly,
       periodDays,
       shortPeriodDays: LOCAL_USAGE_SHORT_PERIOD_DAYS,
       timeZone: this.timeZone,
@@ -460,7 +472,8 @@ export class LocalUsageAnalyticsService {
   }
 
   private async scanAndPersist(): Promise<void> {
-    const scanned = await this.scanUsage(this.resolveScanPeriodDays());
+    const period = this.resolveScanPeriodDays();
+    const scanned = await this.scanUsage(this.snapshot ? period : Math.max(period, await this.legacyPeriodDays()));
     const snapshot = mergeLocalUsageSnapshots(this.snapshot, scanned.localUsage, this.timeZone, this.now());
 
     await this.syncSnapshotsFromCache();
@@ -568,6 +581,22 @@ export class LocalUsageAnalyticsService {
     return path.join(this.options.globalStoragePath, LOCAL_USAGE_SCAN_LEASE_FILE_NAME);
   }
 
+  // Reuse only the length of the previous history, never its per-profile
+  // totals. A short daemon refresh can be the first writer after upgrading.
+  private async legacyPeriodDays(): Promise<number> {
+    try {
+      const raw = await fs.readFile(path.join(this.options.globalStoragePath, PREVIOUS_LOCAL_USAGE_CACHE), "utf8");
+      const previous = asRecord(JSON.parse(raw));
+      const days = asRecord(previous?.["snapshot"])?.["periodDays"];
+      if (previous?.["schemaVersion"] === 9 && typeof days === "number" && Number.isSafeInteger(days)) {
+        return Math.min(days, LOCAL_USAGE_DAILY_RETENTION_DAYS);
+      }
+    } catch {
+      // A missing or damaged legacy cache does not prevent a fresh scan.
+    }
+    return 0;
+  }
+
   private resolveScanPeriodDays(): number {
     const now = this.now();
     const today = dateKey(now, this.timeZone);
@@ -596,7 +625,9 @@ export async function scanLocalUsageAndAccountTokenUsage(
     input,
     attribution,
     indexSessionUsageAccounts(input.sessionAccounts ?? []),
-    input.followerProfiles
+    input.followerProfiles,
+    input.profileRoot,
+    input.accountOnly
   );
 }
 
@@ -604,14 +635,18 @@ async function scanLocalUsageSessionsInternal(
   input: LocalUsageScanInput,
   attribution: UsageAttributionIndex,
   sessionAccounts?: ReadonlyMap<string, string | null>,
-  followerProfiles: ReadonlyMap<string, string> = new Map()
+  followerProfiles: ReadonlyMap<string, string> = new Map(),
+  profileRoot?: string,
+  accountOnly = false
 ): Promise<LocalUsageSnapshots> {
   const shortPeriodDays = Math.max(1, Math.floor(input.shortPeriodDays ?? LOCAL_USAGE_SHORT_PERIOD_DAYS));
   const empty = createEmptySnapshot("unavailable", input.periodDays, input.timeZone, input.now, shortPeriodDays);
   const accountUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
   const accountLifetimeUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
   const tracksAccountUsage = attribution.recordCount > 0 || Boolean(sessionAccounts?.size) || followerProfiles.size > 0;
-  const sources = await usageSources(input.sessionsPath, followerProfiles);
+  const root = profileRoot ?? inferProfileRoot(input.sessionsPath);
+  const sources = await usageSources(input.sessionsPath, followerProfiles, root, accountOnly);
+  const routing = await readUsageRouting(root, followerProfiles);
   if (!sources.length) {
     return {
       localUsage: withRefreshWindow(empty, input.now, input.timeZone),
@@ -654,13 +689,13 @@ async function scanLocalUsageSessionsInternal(
       1) *
       DAY_MS;
   // Deduplicate archived rollouts within each profile, never across owners.
-  const files: Array<{ file: string; owner?: string; local: boolean }> = [];
-  for (const { roots, owner, local } of sources) {
-    for (const file of await findJsonlFiles(roots, oldestRelevantMtime)) {
-      files.push({ file, owner, local });
+  const files: Array<{ file: string; source: UsageSource }> = [];
+  for (const source of sources) {
+    for (const file of await findJsonlFiles(source.roots, oldestRelevantMtime)) {
+      files.push({ file, source });
     }
   }
-  for (const { file, owner, local } of files) {
+  for (const { file, source } of files) {
     let currentModel = UNKNOWN_MODEL;
     let fileHasLocalUsage = false;
     let firstSessionMetaSeen = false;
@@ -673,6 +708,10 @@ async function scanLocalUsageSessionsInternal(
     let subagentStartupTokenEvents = 0;
     let usageHighWater: TokenUsageHighWater | undefined;
     const sessionThreadIds = new Set<string>();
+    let lineNumber = 0;
+    let mirrored: CopiedRange[] | undefined;
+    const { profile, owner, shared } = source;
+    const personal = profile === "personal";
     const pendingSubagentUsage: ScannedTokenUsage[] = [];
 
     const recordUsage = (observation: ScannedTokenUsage): void => {
@@ -704,9 +743,6 @@ async function scanLocalUsageSessionsInternal(
         attributedEventCount += 1;
       }
 
-      if (!local) {
-        return;
-      }
       if (includesShortUsage) {
         const bucketStartAt = localUsageBucketStartAt(observation.timestamp, input.timeZone);
         const bucket = by3Hour.get(bucketStartAt);
@@ -746,6 +782,7 @@ async function scanLocalUsageSessionsInternal(
       });
 
       for await (const line of lines) {
+        lineNumber++;
         // Conversation and tool-output records dominate session bytes. Avoid
         // allocating parsed object graphs unless the line can affect usage.
         if (!LOCAL_USAGE_EVENT_MARKER.test(line)) {
@@ -767,10 +804,11 @@ async function scanLocalUsageSessionsInternal(
             firstSessionMetaSeen = true;
             for (const threadId of readSessionThreadIds(payload)) {
               sessionThreadIds.add(threadId);
+              mirrored ??= routing.ignored.get(profile + ":" + threadId);
             }
             // A runtime journal tracks account changes within a thread. Use
             // the session creator only for threads that have no such journal.
-            if (!owner && sessionAccounts?.size && ![...sessionThreadIds].some((id) => attribution.byThread.has(id))) {
+            if (personal && sessionAccounts?.size && ![...sessionThreadIds].some((id) => attribution.byThread.has(id))) {
               sessionAccountId = resolveSessionUsageAccount(payload, sessionAccounts);
             }
             isSpawnedSubagent = isSpawnedSubagentSession(payload);
@@ -819,6 +857,11 @@ async function scanLocalUsageSessionsInternal(
 
         const advanced = advanceTokenUsageHighWater(payload, usageHighWater);
         usageHighWater = advanced?.highWater ?? usageHighWater;
+        // Keep cumulative counters in step but charge copied messages only in
+        // their original profile, even after the user has stopped sharing.
+        if (mirrored?.some((range) => lineNumber >= range.start && lineNumber <= range.end)) {
+          continue;
+        }
         const usage = advanced?.delta;
         if (!usage) {
           continue;
@@ -839,18 +882,26 @@ async function scanLocalUsageSessionsInternal(
         }
 
         const model = currentModel || UNKNOWN_MODEL;
-        const attributionRecord = includesAccountUsage && !owner
-          ? findUsageAttribution(sessionThreadIds, timestamp, attribution.byThread)
-          : undefined;
+        const attributionRecord =
+          includesAccountUsage && personal
+            ? findUsageAttribution(sessionThreadIds, timestamp, attribution.byThread)
+            : undefined;
         const quotaWindows = includesAccountUsage ? readTokenUsageQuotaWindows(payload) : [];
+        const window = includesAccountUsage && shared ? routing.windows.find((w) => w.at <= timestamp) : undefined;
+        const sharedOwner = window?.profile ? routing.accounts.get(window.profile) : undefined;
         const observation: ScannedTokenUsage = {
           usage,
           timestamp,
           model,
-          // An isolated directory has one owner. A reused thread id or
-          // legacy personal journal must not transfer usage across profiles.
-          attributionAccountId: owner ?? (attributionRecord && followerProfiles.has(attributionRecord.a)
-            ? undefined : attributionRecord?.a ?? sessionAccountId),
+          // An older personal run on the same thread cannot claim an event
+          // that occurred during a shared follower login.
+          attributionAccountId: !personal
+            ? owner
+            : window?.profile
+              ? sharedOwner
+              : attributionRecord && followerProfiles.has(attributionRecord.a)
+                ? undefined
+                : attributionRecord?.a ?? sessionAccountId,
           quotaWindows,
           primaryQuotaWindow: selectPrimaryQuotaWindow(quotaWindows),
           afterSubagentBoundary: subagentUsageBoundaryReached
@@ -1015,36 +1066,113 @@ export function findAccountTokenUsageWindow(
   return aggregate;
 }
 
-function defaultSessionsPath(): string {
-  const codexHome = activeFollowerHome() || personalIdeHome() || process.env["CODEX_HOME"]?.trim() || path.join(os.homedir(), ".codex");
-  return path.join(codexHome, "sessions");
+type CopiedRange = { profile: string; id: string; start: number; end: number };
+type LoginWindow = { at: number; profile?: string };
+
+async function readUsageRouting(root: string | undefined, profiles: ReadonlyMap<string, string>) {
+  const ignored = new Map<string, CopiedRange[]>();
+  const accounts = new Map(Array.from(profiles, ([id, home]) => [path.basename(home), id]));
+  async function read<T>(file: string, fallback: T): Promise<T> {
+    if (!root) return fallback;
+    try {
+      return JSON.parse(await fs.readFile(path.join(root, file), "utf8")) as T;
+    } catch (error) {
+      if (isErrorCode(error, "ENOENT")) return fallback;
+      throw error;
+    }
+  }
+  const windows = await read<LoginWindow[]>("ide-usage-windows.json", []);
+  const shares = await read<{ ignored: CopiedRange[] }>("ide-thread-shares.json", { ignored: [] });
+  for (const range of shares.ignored) {
+    const key = range.profile + ":" + range.id;
+    const entries = ignored.get(key) ?? [];
+    entries.push(range);
+    ignored.set(key, entries);
+  }
+  return { ignored, accounts, windows: windows.reverse() };
 }
 
-async function usageSources(sessionsPath: string, profiles: ReadonlyMap<string, string>) {
-  const sources: Array<{ roots: string[]; owner?: string; local: boolean }> = [];
-  const activeHome = path.dirname(path.resolve(sessionsPath));
-  let selectedFollower = false;
+function defaultSessionsPath(root: string): string {
+  // Both the editor and the headless refresh use the common IDE home as the
+  // starting point, even if the last selected identity is a follower.
+  const ide = path.join(root, "ide-home");
+  if (
+    personalIdeHome() ||
+    existsSync(ide) ||
+    existsSync(path.join(root, "ide-cli")) ||
+    existsSync(path.join(root, "follower-homes"))
+  ) {
+    return path.join(ide, "sessions");
+  }
+  // Standalone and remote hosts may have no Manager profile layout.
+  return path.join(process.env["CODEX_HOME"]?.trim() || path.join(os.homedir(), ".codex"), "sessions");
+}
+
+// Direct scans can start from either side of an IDE conversation share.
+function inferProfileRoot(sessionsPath: string): string | undefined {
+  const home = path.dirname(path.resolve(sessionsPath));
+  if (path.basename(home) === "ide-home") {
+    return path.dirname(home);
+  }
+  const parent = path.dirname(path.dirname(home));
+  return isFollowerDirectory(parent, home) ? parent : undefined;
+}
+
+type UsageSource = { roots: string[]; profile: string; owner?: string; shared: boolean };
+
+async function usageSources(
+  sessionsPath: string,
+  profiles: ReadonlyMap<string, string>,
+  root: string | undefined,
+  accountOnly: boolean
+): Promise<UsageSource[]> {
+  const sources: UsageSource[] = [];
+  const requested = path.dirname(path.resolve(sessionsPath));
+  const personal =
+    root && isFollowerDirectory(root, requested) ? path.join(root, "ide-home", "sessions") : sessionsPath;
+  const shared = !!root && !path.relative(path.join(root, "ide-home"), path.dirname(personal));
+
+  // A stopped pairing can leave real, locally generated usage behind. Include
+  // it in the machine total only. Never attribute it via another login's journal.
+  const homes = new Map<string, string | undefined>();
   for (const [owner, home] of profiles) {
-    const local = !path.relative(home, activeHome);
-    selectedFollower ||= local;
-    // Never follow a junction or symlink from one account into another.
-    if (!(await isRealDirectory(path.dirname(home))) || !(await isRealDirectory(home))) {
-      continue;
+    homes.set(path.resolve(home), owner);
+  }
+  if (root && !accountOnly) {
+    const dir = path.resolve(root, "follower-homes");
+    if (await isRealDirectory(dir)) {
+      for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+        const home = path.join(dir, entry.name);
+        if (entry.isDirectory() && isFollowerDirectory(root, home) && !homes.has(home)) {
+          homes.set(home, undefined);
+        }
+      }
+    }
+  }
+
+  async function add(sessions: string, profile: string, owner?: string) {
+    const home = path.dirname(sessions);
+    if (profile !== "personal" && !(await isRealDirectory(path.dirname(home)))) {
+      return;
+    }
+    if (!(await isRealDirectory(home))) {
+      return;
     }
     const roots: string[] = [];
-    for (const root of getSessionRoots(path.join(home, "sessions"))) {
-      if (await isRealDirectory(root)) {
-        roots.push(root);
+    for (const dir of getSessionRoots(sessions)) {
+      if (await isRealDirectory(dir)) {
+        roots.push(dir);
       }
     }
     if (roots.length) {
-      sources.push({ roots, owner, local });
+      sources.push({ roots, profile, owner, shared: profile === "personal" && shared });
     }
   }
-  if (!selectedFollower && path.basename(path.dirname(activeHome)).toLowerCase() !== "follower-homes") {
-    const roots = getSessionRoots(sessionsPath);
-    if (await hasDirectory(roots)) {
-      sources.push({ roots, local: true });
+
+  await add(path.resolve(personal), "personal");
+  for (const [home, owner] of homes) {
+    if (path.relative(path.dirname(personal), home)) {
+      await add(path.join(home, "sessions"), path.basename(home), owner);
     }
   }
   return sources;
@@ -2310,22 +2438,6 @@ async function visit(directory: string, filesByName: Map<string, string>, oldest
       }
     }
   }
-}
-
-async function isDirectory(target: string): Promise<boolean> {
-  try {
-    return (await fs.stat(target)).isDirectory();
-  } catch (error) {
-    if (isErrorCode(error, "ENOENT")) {
-      return false;
-    }
-    throw error;
-  }
-}
-
-async function hasDirectory(targets: readonly string[]): Promise<boolean> {
-  const results = await Promise.all(targets.map((target) => isDirectory(target)));
-  return results.some(Boolean);
 }
 
 function parseCache(raw: string): LocalUsageCache | undefined {

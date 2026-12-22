@@ -1,4 +1,6 @@
 import * as vscode from "vscode";
+import { publishThreadShareStatus } from "../presentation/dashboard/panel";
+import { registerThreadSharing } from "../codex/threadSharing";
 import { AccountsCommandService } from "../application/accounts/commandService";
 export { refreshImportedAccountQuota } from "../application/accounts/quota";
 import { CodexAccountRecord } from "../core/types";
@@ -35,6 +37,7 @@ export function registerCommands(
     requestQuotaCountdownAfterManualReset?: (accountId: string) => void;
   } = {}
 ): void {
+  registerThreadSharing(context, repo, publishThreadShareStatus);
   const service = new AccountsCommandService(
     context,
     repo,

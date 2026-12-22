@@ -3,7 +3,15 @@ import { childPolicy } from "./childEnvironment";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { registerFollowerRouter } from "./followerHome";
+import type { CodexTokens } from "../core/types";
+import { existsSync } from "node:fs";
+import {
+  activeIdeHome,
+  registerFollowerRouter,
+  SHARED_HOME_MARKER,
+  writeFollowerAuth,
+  writePrivateFile
+} from "./followerHome";
 import { installIdeCli, isFollowerDirectory, selectedIdeHome } from "./ideCli";
 import { resolveOpenAiCodexCliPath } from "./hotSwitchRuntime";
 
@@ -38,7 +46,7 @@ export function installFollowerRouter(context: vscode.ExtensionContext, root: st
     return home && home !== personal ? home : undefined;
   }
 
-  async function select(home?: string): Promise<void> {
+  async function select(home?: string, tokens?: CodexTokens, refreshOnly = false): Promise<void> {
     if (vscode.env.remoteName || config().get<boolean>("runCodexInWindowsSubsystemForLinux")) {
       throw new Error("从端隔离需要本地 VS Code 窗口，暂不支持远程或 WSL 运行环境。");
     }
@@ -48,46 +56,118 @@ export function installFollowerRouter(context: vscode.ExtensionContext, root: st
       retries: { retries: 20, minTimeout: 25, maxTimeout: 150 }
     });
     try {
-      await switchProfile(home);
+      if (refreshOnly) {
+        // A background renewal must never select an account or overwrite
+        // the next login after a concurrent switch in another window.
+        if (home && tokens && home === current()) await writeFollowerAuth(activeIdeHome()!, tokens);
+      } else {
+        await switchProfile(home, tokens);
+      }
     } finally {
       await release();
     }
   }
 
-  async function switchProfile(home?: string): Promise<void> {
+  async function switchProfile(home?: string, tokens?: CodexTokens): Promise<void> {
     const previous = current();
+    const previousHome = activeIdeHome();
     const old = configured();
     const global = config().inspect?.<string>("cliExecutable")?.globalValue;
     if (old && (!legacyHome(old) || (global && global !== old))) {
       throw new Error("请先清除自定义 chatgpt.cliExecutable，避免覆盖现有配置。");
     }
     if (home && !isFollowerDirectory(root, home)) throw new Error("无效的插件会话目录");
-    home ??= personal;
-    await fs.mkdir(home, { recursive: true, mode: 0o700 });
-    if (!(await fs.lstat(home)).isDirectory()) throw new Error("无效的插件会话目录");
-    const policy = await childPolicy(home);
+    const profile = home ?? personal;
+    const marker = path.join(profile, SHARED_HOME_MARKER);
+    // Early activation reinstalls the last known working launcher. Only
+    // change the home once the repository has supplied the selected login.
+    const wasShared = Boolean(home && existsSync(marker));
+    const shared =
+      home &&
+      (tokens
+        ? !vscode.workspace.getConfiguration("codexAccounts").get<boolean>("accountIsolationEnabled", false)
+        : wasShared);
+    const effective = shared ? personal : profile;
+    for (const dir of new Set([...(home ? [path.dirname(home)] : []), profile, effective])) {
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      if (!(await fs.lstat(dir)).isDirectory()) throw new Error("无效的插件会话目录");
+    }
+    const policy = await childPolicy(effective);
     const bundled = await resolveOpenAiCodexCliPath();
-    const changed = await installIdeCli(
-      root,
-      home,
-      bundled,
-      policy,
-      process.platform === "win32" ? context.asAbsolutePath("runtime/follower-amd64.exe") : undefined
-    );
+    const authFile = path.join(effective, "auth.json");
+    const before = tokens ? await readOptional(authFile) : undefined;
+    let changed: boolean;
+    try {
+      if (tokens) await writeFollowerAuth(effective, tokens);
+      if (shared && !wasShared) await writePrivateFile(marker, "");
+      if (!shared && wasShared) await fs.rm(marker);
+      changed = await installIdeCli(
+        root,
+        profile,
+        bundled,
+        policy,
+        process.platform === "win32" ? context.asAbsolutePath("runtime/follower-amd64.exe") : undefined,
+        effective
+      );
+    } catch (error) {
+      if (tokens) {
+        if (before === undefined) await fs.rm(authFile, { force: true });
+        else await writePrivateFile(authFile, before);
+        if (wasShared) await writePrivateFile(marker, "");
+        else await fs.rm(marker, { force: true });
+      }
+      throw error;
+    }
     // cliExecutable is application-scoped. Never publish host paths to it.
     if (old && configured() === old) {
       await config().update("cliExecutable", undefined, vscode.ConfigurationTarget.Global);
     }
     if (configured()) throw new Error("工作区覆盖了 chatgpt.cliExecutable，请检查工作区设置。");
-    if (previous && previous !== home) await fs.rm(path.join(previous, "auth.json"), { force: true });
-    if (!changed && !old) return;
+    if (previous && previousHome && (previousHome !== effective || !home)) {
+      await fs.rm(path.join(previousHome, "auth.json"), { force: true });
+    }
+    if (shared && home) await fs.rm(path.join(home, "auth.json"), { force: true });
+    if (previous !== home || previousHome !== effective) {
+      await recordUsageSwitch(root, shared ? home : undefined).catch(() => {
+        void vscode.window.showWarningMessage("已切换账号。无法记录共用环境的用量归属，请检查 Manager 存储目录。");
+      });
+    }
+    if (!changed && !old && previousHome === effective) return;
     if (!vscode.extensions.getExtension("openai.chatgpt")?.isActive) return;
     const action = "重载当前窗口";
     void vscode.window
-      .showInformationMessage("Codex 会话目录已切换。请保存工作并重载所有使用 Codex 的窗口，重载前仍是原会话。", action)
+      .showInformationMessage(
+        "Codex 账号或会话目录已切换。请保存工作并重载所有使用 Codex 的窗口，重载前仍是原会话。",
+        action
+      )
       .then((choice) => {
         if (choice === action) void vscode.commands.executeCommand("workbench.action.reloadWindow");
       });
   }
-  registerFollowerRouter({ personal, current, select });
+  registerFollowerRouter({ personal, current, select, refresh: (home, tokens) => select(home, tokens, true) });
+}
+
+async function readOptional(file: string): Promise<string | undefined> {
+  try {
+    if (!(await fs.lstat(file)).isFile()) throw new Error("插件文件不能是链接");
+    return await fs.readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+// Directory ownership is no longer enough to attribute a resumed conversation.
+// Keep only the profile digest and the time of each login transition.
+async function recordUsageSwitch(root: string, home?: string) {
+  const file = path.join(root, "ide-usage-windows.json");
+  const raw = await readOptional(file);
+  if (!raw && !home) return;
+  const now = Date.now();
+  const windows = JSON.parse(raw ?? "[]") as Array<{ at: number; profile?: string }>;
+  windows.push({ at: now, profile: home ? path.basename(home) : undefined });
+  await writePrivateFile(
+    file,
+    JSON.stringify(windows.filter((_, i) => i === windows.length - 1 || windows[i + 1]!.at > now - 32 * 86400000))
+  );
 }

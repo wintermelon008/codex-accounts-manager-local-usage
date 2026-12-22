@@ -5,7 +5,8 @@ import type {
   DashboardSettingValue,
   DashboardSettings,
   DashboardSeamlessRuntimeViewModel,
-  DashboardState
+  DashboardState,
+  ThreadShareStatus
 } from "../../src/domain/dashboard/types";
 import { useState } from "preact/hooks";
 import { DASHBOARD_LOCAL_USAGE_RANGE_OPTIONS as LOCAL_USAGE_RANGE_OPTIONS } from "../../src/domain/dashboard/types";
@@ -191,6 +192,8 @@ export function SettingsOverlay(props: {
   onThresholdPreview: (key: "yellow" | "green", value: number) => void;
   onThresholdCommit: (key: "yellow" | "green", value: number) => void;
   onOpenSettingsJson: () => void;
+  onShareIdeThread: () => void;
+  threadShareStatus?: ThreadShareStatus;
   proxyTestPending: boolean;
   onTestProxy: () => void;
   onIntegrationSettingToggle: (settingId: string, enabled: boolean) => void;
@@ -202,6 +205,26 @@ export function SettingsOverlay(props: {
     props.onSendSetting(key, value);
   };
   const quotaCountdownAutoStartCopy = resolveQuotaCountdownAutoStartCopy(props.lang);
+  const isolated = props.settings.accountIsolationEnabled;
+  const isolation = props.lang === "zh" ? {
+    title: "账号级环境隔离",
+    sub: isolated
+      ? "个人账号共用一个环境，每个从账号独立。分享后，对话会在选定环境间双向同步。"
+      : "所有账号共用 VS Code 环境，与 ChatGPT 桌面端分开。可从独立环境分享旧对话。",
+    share: "分享单条对话"
+  } : props.lang === "zh-hant" ? {
+    title: "帳號層級環境隔離",
+    sub: isolated
+      ? "個人帳號共用一個環境，每個從帳號獨立。可選擇一則對話在指定環境間雙向同步。"
+      : "所有帳號共用 VS Code 環境，與 ChatGPT 桌面版分開。可從舊環境分享個別對話。",
+    share: "分享單則對話"
+  } : {
+    title: "Account isolation",
+    sub: isolated
+      ? "Personal accounts share one profile. Each follower has its own. Share a conversation to sync it both ways."
+      : "All accounts share one VS Code profile, separate from ChatGPT desktop. You can share chats from older profiles.",
+    share: "Share a conversation"
+  };
   const operationsCopy = resolveOperationsCopy(props.lang);
   const sharedUsageSyncCopy = resolveSharedUsageSyncCopy(props.lang);
 
@@ -385,6 +408,35 @@ export function SettingsOverlay(props: {
               ) : null}
               {activeSection === "switching" ? (
                 <section id="settings-section-switching" class="settings-section-panel" role="tabpanel">
+                  {props.settings.localIdeProfilesAvailable && (
+                    <div class="account-isolation">
+                      <SettingsToggleBlock
+                        title={isolation.title}
+                        sub={isolation.sub}
+                        enabled={isolated}
+                        onToggle={(enabled) => patchAndSend("accountIsolationEnabled", enabled)}
+                      >
+                        <div class="thread-share-actions">
+                          <button
+                            type="button"
+                            class="share-ide-thread"
+                            disabled={props.threadShareStatus?.phase === "saving"}
+                            onClick={props.onShareIdeThread}
+                          >
+                            {isolation.share}
+                          </button>
+                          {props.threadShareStatus && (
+                            <span
+                              role={props.threadShareStatus.phase === "error" ? "alert" : "status"}
+                              class="thread-share-status"
+                            >
+                              {props.threadShareStatus.message}
+                            </span>
+                          )}
+                        </div>
+                      </SettingsToggleBlock>
+                    </div>
+                  )}
                   <SettingsToggleBlock
                     title={
                       props.lang === "zh"

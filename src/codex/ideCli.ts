@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, readlinkSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -44,7 +44,8 @@ export async function installIdeCli(
   home: string,
   bundled: string,
   policy: string,
-  windowsLauncher?: string
+  windowsLauncher?: string,
+  effectiveHome = home
 ): Promise<boolean> {
   const selector = path.join(root, "ide-cli");
   const previous = selectedIdeHome(root);
@@ -59,10 +60,17 @@ export async function installIdeCli(
   const shim = path.join(root, "hot-switch-runtime", "codex-app-server-shim");
   const follower = isFollowerDirectory(root, home);
   const original = originalCliPath(bundled);
-  const cli = !follower && (await shimMatches(shim, original, home)) ? shim : original;
-  // The bundled path will point back at the selector. Only execute the
-  // original or the personal hot-switch launcher from the profile wrapper.
-  const wrapper = posixFollowerCli(home, cli, follower, policy);
+  const runtime = await readHomeRuntime(shim, effectiveHome);
+  const useShim = !follower && runtime?.realCliPath === original && (await isLauncherFile(shim));
+  // The login still determines which executable may run. The conversation
+  // home determines which provider IDs must be available when resuming.
+  const wrapper = posixFollowerCli(
+    effectiveHome,
+    useShim ? shim : original,
+    follower,
+    policy,
+    useShim ? [] : directProviderOverrides(runtime?.http === true)
+  );
   const prior = await fs.readFile(target, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return undefined;
@@ -71,7 +79,7 @@ export async function installIdeCli(
   try {
     if (previous !== home) await replaceLink(selector, target);
     const overlay = await installRemoteCliOverlay(bundled, selector, [shim]);
-    return overlay.installed || previous !== home;
+    return overlay.installed || previous !== home || prior !== wrapper;
   } catch (error) {
     if (previous !== home && selectedIdeHome(root) === home) {
       if (previous) await replaceLink(selector, path.join(previous, IDE_LAUNCHER));
@@ -85,14 +93,39 @@ export async function installIdeCli(
   }
 }
 
-// An old shim can still reference the desktop home or a removed extension.
-async function shimMatches(shim: string, original: string, home: string): Promise<boolean> {
+// The CLI path can change on upgrade. Keep the provider identity for the
+// same IDE home, but never run a launcher pointing at the previous binary.
+async function readHomeRuntime(shim: string, home: string) {
   try {
-    const state = JSON.parse(await fs.readFile(shim + ".json", "utf8")) as { realCliPath?: string; codexHome?: string };
-    return state.realCliPath === original && state.codexHome === home && (await fs.stat(shim)).isFile();
+    const state = JSON.parse(await fs.readFile(shim + ".json", "utf8")) as {
+      realCliPath?: string;
+      codexHome?: string;
+      forceHttpTransport?: boolean;
+    };
+    if (state.codexHome !== home) return undefined;
+    return { realCliPath: state.realCliPath, http: state.forceHttpTransport !== false };
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+async function isLauncherFile(shim: string): Promise<boolean> {
+  return fs.stat(shim).then(
+    (info) => info.isFile(),
+    () => false
+  );
+}
+
+// Match the ChatGPT branch of buildRealCliArgs in codex-app-server-shim.cjs.
+// Only use the active login. Never inherit the personal Gateway URL, adapter
+// token, or runtime owner. Other profiles retain their normal default.
+function directProviderOverrides(http: boolean): string[] {
+  const openai = '{ name="OpenAI", wire_api="responses", requires_openai_auth=true, supports_websockets=false }';
+  return [
+    ...(http ? ['model_provider="codex-accounts-seamless-http"'] : []),
+    "model_providers.codex-accounts-seamless-http=" + openai,
+    "model_providers.codex-accounts-gateway=" + openai
+  ];
 }
 
 // Windows users need no symlink privilege. Keep the real executable next
@@ -107,14 +140,26 @@ async function installWindowsLauncher(cli: string, source: string, root: string)
     return undefined;
   });
   if (prior !== undefined) {
+    if (path.relative(prior, root) || !(await fs.lstat(original)).isFile()) {
+      throw new Error("Windows 启动程序不匹配，请检查官方 Codex 插件安装目录。");
+    }
+    const installed = await fs.readFile(cli);
+    if (installed.equals(launcher)) return false;
+    // Only upgrade the known 0.1.22 launcher. Keep the original CLI in place.
     if (
-      path.relative(prior, root) ||
-      !(await fs.lstat(original)).isFile() ||
-      !(await fs.readFile(cli)).equals(launcher)
+      createHash("sha256").update(installed).digest("hex") !==
+      "dbaf3031e0be52b4144eb952f0706f1f0aca301abe2bb077e21764c75b4962c4"
     ) {
       throw new Error("Windows 启动程序不匹配，请检查官方 Codex 插件安装目录。");
     }
-    return false;
+    const replacement = cli + "." + randomUUID();
+    try {
+      await fs.writeFile(replacement, launcher, { flag: "wx" });
+      await fs.rename(replacement, cli);
+    } finally {
+      await fs.rm(replacement, { force: true });
+    }
+    return true;
   }
   const temp = cli + "." + randomUUID();
   await fs.writeFile(temp, launcher, { flag: "wx" });

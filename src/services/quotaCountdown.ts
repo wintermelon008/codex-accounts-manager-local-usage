@@ -1,4 +1,4 @@
-import { activeFollowerHome } from "../codex/followerHome";
+import { activeIdeHome } from "../codex/followerHome";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { CodexTokens } from "../core/types";
@@ -144,7 +144,7 @@ export function selectQuotaCountdownModel(payload: unknown): string | undefined 
 }
 
 async function loadCodexModelCache(): Promise<unknown> {
-  const raw = await fs.readFile(path.join(activeFollowerHome() ?? getCodexHome(), "models_cache.json"), "utf8");
+  const raw = await fs.readFile(path.join(activeIdeHome() ?? getCodexHome(), "models_cache.json"), "utf8");
   return JSON.parse(raw) as unknown;
 }
 

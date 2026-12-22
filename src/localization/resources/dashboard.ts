@@ -68,7 +68,7 @@ const en: DashboardCopy = {
   localUsageUnavailable: "No recent local Codex session usage was found.",
   localUsageEvents: "Usage events",
   localUsageModelUnknown: "Unknown model",
-  localUsageNote: "Local session observation only; not account quota or billing.",
+  localUsageNote: "Includes all accounts on this device. Quota and billing are tracked separately.",
   localUsagePriceNote:
     "Estimated with standard short-context token rates in USD; local records cannot price modality/time/call-based products such as audio, images, video, transcription, and tools.",
   localUsageRange24Hours: "24h",
@@ -376,7 +376,7 @@ export const dashboardCopyResources = defineLocaleResources(en, {
     localUsageUnavailable: "未找到近期本机 Codex 会话用量。",
     localUsageEvents: "用量事件",
     localUsageModelUnknown: "未知模型",
-    localUsageNote: "仅来自本机会话记录，不代表账号配额或账单。",
+    localUsageNote: "汇总本机所有账号的会话用量，不代表配额或账单。",
     localUsagePriceNote:
       "按 OpenAI 标准短上下文 Token 单价估算；本地记录无法准确计算音频、图像、视频、转写和工具等按模态/时间/调用次数计价的项目。",
     localUsageRange24Hours: "24h",

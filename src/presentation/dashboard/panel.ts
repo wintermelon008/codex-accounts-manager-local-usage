@@ -6,7 +6,8 @@ import type {
   DashboardClientMessage,
   DashboardHostMessage,
   DashboardSettingKey,
-  DashboardSettingValue
+  DashboardSettingValue,
+  ThreadShareStatus
 } from "../../domain/dashboard/types";
 import { ExtensionSettingsStore } from "../../infrastructure/config/extensionSettings";
 import { AccountsRepository, getPrivateStatePaths } from "../../storage";
@@ -379,6 +380,11 @@ class DashboardPanelController {
     await this.publishState(true);
   }
 
+  async publishThreadShareStatus(status: ThreadShareStatus): Promise<void> {
+    if (!this.panel || !this.webviewReady) return;
+    await this.panel.webview.postMessage({ type: "dashboard:threadShareStatus", status } satisfies DashboardHostMessage);
+  }
+
   private async publishRuntimeStatus(): Promise<void> {
     if (!this.panel || !this.webviewReady || !this.hotSwitchRuntime) {
       return;
@@ -423,9 +429,10 @@ class DashboardPanelController {
     this.usageAnalytics ??= new LocalUsageAnalyticsService({
       globalStoragePath: getPrivateStatePaths(this.context).root,
       listAccounts: () => this.repo.listAccounts(),
-      // Keep the Dashboard read-only at startup. The local session scan can
-      // cover hundreds of megabytes and is intentionally user-triggered.
-      backgroundRefreshEnabled: false
+      // Replace an existing single-profile cache once. Normal Dashboard
+      // refreshes remain user-triggered.
+      backgroundRefreshEnabled: false,
+      rebuildLegacyCache: true
     });
     this.usageAnalytics.setEnabledRanges(this.settingsStore.getDashboardSettings().localUsageEnabledRanges);
     return this.usageAnalytics;
@@ -451,6 +458,10 @@ export function openQuotaSummaryPanel(
     hotSwitchRuntime
   );
   dashboardPanelController.open();
+}
+
+export function publishThreadShareStatus(status: ThreadShareStatus): void {
+  void dashboardPanelController?.publishThreadShareStatus(status).catch(() => undefined);
 }
 
 export async function refreshQuotaSummaryPanel(): Promise<void> {

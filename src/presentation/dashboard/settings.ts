@@ -37,6 +37,10 @@ export async function handleDashboardSettingUpdate(
         updated = true;
       }
       break;
+    case "accountIsolationEnabled":
+      if (typeof value !== "boolean" || vscode.env.remoteName) return false;
+      await config.update(key, value, vscode.ConfigurationTarget.Global);
+      return true;
     case "codexAppRestartEnabled":
     case "advancedAppearanceEnabled":
     case "forceFastModeEnabled":

@@ -11,6 +11,7 @@ import {
   DASHBOARD_ACCOUNT_PAGE_SIZE_OPTIONS,
   DASHBOARD_ACCOUNTS_PAGE_SIZE,
   type DashboardHostMessage,
+  type ThreadShareStatus,
   type DashboardAccountPageSize,
   type DashboardAccountPlanFilter,
   type DashboardSharingFilter,
@@ -125,6 +126,7 @@ function App({ extensionVersion }: { extensionVersion?: string }) {
   const [repairRuntimeOpen, setRepairRuntimeOpen] = useState(false);
   const [sharingOpen, setSharingOpen] = useState(false);
   const [sharingAccountIds, setSharingAccountIds] = useState<string[]>([]);
+  const [threadShareStatus, setThreadShareStatus] = useState<ThreadShareStatus>();
   const [wakeupOpen, setWakeupOpen] = useState(false);
   const [wakeupAccountId, setWakeupAccountId] = useState<string>();
   const [wakeupResult, setWakeupResult] =
@@ -205,6 +207,10 @@ function App({ extensionVersion }: { extensionVersion?: string }) {
   });
   useDashboardHostSync({
     handleHostMessage: (message) => {
+      if (message.type === "dashboard:threadShareStatus") {
+        setThreadShareStatus(message.status);
+        return;
+      }
       modals.handleHostMessage(message);
       if (
         message.type === "dashboard:action-result" &&
@@ -1476,6 +1482,8 @@ function App({ extensionVersion }: { extensionVersion?: string }) {
         onAutoRefreshValue={handleAutoRefreshValue}
         onThresholdPreview={handleThresholdPreview}
         onThresholdCommit={handleThresholdCommit}
+        threadShareStatus={threadShareStatus}
+        onShareIdeThread={() => postMessageToHost({ type: "dashboard:shareIdeThread" })}
         onOpenSettingsJson={() => postMessageToHost({ type: "dashboard:openSettingsJson" })}
         proxyTestPending={isActionPending("testProxy")}
         onTestProxy={() => sendAction("testProxy")}

@@ -30,7 +30,14 @@ func main() {
 	} else {
 		cli = readPath(filepath.Join(home, "cli-path"))
 	}
-	if !strings.EqualFold(filepath.Base(home), "ide-home") {
+	profile := home
+	follower := !strings.EqualFold(filepath.Base(home), "ide-home")
+	if follower {
+		if _, err = os.Stat(filepath.Join(profile, "use-ide-home")); err == nil {
+			home = filepath.Join(filepath.Dir(filepath.Dir(profile)), "ide-home")
+		} else if !os.IsNotExist(err) {
+			panic("Invalid Codex profile marker")
+		}
 		if _, err = os.Stat(filepath.Join(home, "auth.json")); err != nil {
 			panic("Inactive Codex profile")
 		}
@@ -50,11 +57,14 @@ func main() {
 	args := os.Args[1:]
 	for _, arg := range args {
 		if arg == "app-server" {
-			policy, err := os.ReadFile(filepath.Join(home, "child-policy"))
+			policy, err := os.ReadFile(filepath.Join(profile, "child-policy"))
 			if err != nil {
 				panic("Missing child environment policy")
 			}
 			args = append(args, "-c", string(policy))
+			if follower {
+				args = append(args, "-c", `cli_auth_credentials_store="file"`)
+			}
 			break
 		}
 	}

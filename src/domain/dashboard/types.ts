@@ -27,6 +27,7 @@ export type DashboardSettingKey =
   | "localUsageEnabledRanges"
   | "localUsageShowEquivalentPrice"
   | "sharedUsageSyncIntervalMinutes"
+  | "accountIsolationEnabled"
   | "codexAppRestartEnabled"
   | "codexAppRestartMode"
   | "backgroundTokenRefreshEnabled"
@@ -67,6 +68,8 @@ export interface DashboardSettings {
   localUsageShowEquivalentPrice: boolean;
   /** Minimum spacing, in minutes, between automatic follower usage publishes. */
   sharedUsageSyncIntervalMinutes?: number;
+  accountIsolationEnabled: boolean;
+  localIdeProfilesAvailable: boolean;
   codexAppRestartEnabled: boolean;
   codexAppRestartMode: "auto" | "manual";
   backgroundTokenRefreshEnabled: boolean;
@@ -925,7 +928,13 @@ export interface DashboardActionResultPayload {
   resetCredits?: import("../../core/types").CodexResetCreditsSnapshot;
 }
 
+export type ThreadShareStatus = {
+  phase: "select" | "saving" | "done" | "error";
+  message: string;
+};
+
 export type DashboardHostMessage =
+  | { type: "dashboard:threadShareStatus"; status: ThreadShareStatus }
   | {
       type: "dashboard:snapshot";
       state: DashboardState;
@@ -963,4 +972,5 @@ export type DashboardClientMessage =
     }
   | { type: "dashboard:pickCodexAppPath" }
   | { type: "dashboard:clearCodexAppPath" }
+  | { type: "dashboard:shareIdeThread" }
   | { type: "dashboard:openSettingsJson" };
