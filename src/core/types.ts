@@ -122,15 +122,24 @@ export interface CodexQuotaSummary {
   rawData?: unknown;
 }
 
-/** Persistent concurrency and rate aggregates for one quota reset window. */
-export interface CodexAccountConcurrencyWindowStats {
-  window: "hourly" | "weekly";
-  resetAt: number;
-  windowMinutes?: number;
-  maxConcurrency: number;
+/** Per-turn timing and token deltas for a rolling hour. IDs are opaque. */
+export interface AccountActivityTurn {
+  id: string;
+  session: string;
+  start: number;
+  end: number;
   totalTokens: number;
-  totalDurationMs: number;
+  /** Monotonic runtime measurement, independent of wall-clock timestamp resolution. */
+  durationMs?: number;
+  samples: Array<[at: number, tokens: number]>;
+  peak?: [at: number, sessions: number];
 }
+
+export type AccountMetricSource = {
+  period: "current" | "previous";
+  window: "hourly";
+  windowMinutes: 60;
+};
 
 /** Codex 主动重置次数明细 */
 export interface CodexResetCredit {
@@ -270,8 +279,8 @@ export interface CodexAccountRecord {
   lastQuotaAt?: number;
   /** 配额摘要 */
   quotaSummary?: CodexQuotaSummary;
-  /** 当前/历史额度窗口内的会话并发与速率聚合。 */
-  concurrencyWindows?: CodexAccountConcurrencyWindowStats[];
+  /** 最近一小时的会话活动，独立于额度窗口。 */
+  hourlyActivity?: AccountActivityTurn[];
   /** 配额错误信息 */
   quotaError?: CodexQuotaErrorInfo;
   /** 后台 OAuth 续期最后一次实际尝试时间戳 (毫秒) */

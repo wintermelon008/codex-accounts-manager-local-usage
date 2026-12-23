@@ -599,10 +599,12 @@ export function SavedAccountCard(props: {
                 <CardDetailRow
                   label={resolveBackLabel("maxConcurrency", props.lang)}
                   value={formatMaxConcurrency(account.maxConcurrency, props.lang)}
+                  source={formatMetricSource(account.maxConcurrencySource, props.lang)}
                 />
                 <CardDetailRow
                   label={resolveBackLabel("averageTokenRate", props.lang)}
                   value={formatAverageTokenRate(account.averageTokenRate, props.lang)}
+                  source={formatMetricSource(account.averageTokenRateSource, props.lang)}
                 />
                 <CardDetailRow
                   label={resolveBackLabel("status", props.lang)}
@@ -722,12 +724,23 @@ function resolveBackLabel(
   return labels[key];
 }
 
+function formatMetricSource(
+  source: DashboardAccountViewModel["maxConcurrencySource"],
+  lang: DashboardState["lang"]
+): string | undefined {
+  if (!source) return undefined;
+  const previous = source.period === "previous";
+  if (lang === "zh") return previous ? "上次 1h" : "当前 1h";
+  if (lang === "zh-hant") return previous ? "上次 1h" : "目前 1h";
+  return previous ? "Last 1h" : "Current 1h";
+}
+
 function formatMaxConcurrency(value: number | undefined, lang: DashboardState["lang"]): string {
   if (value == null || value <= 0) {
     return lang === "zh" ? "暂无记录" : lang === "zh-hant" ? "暫無記錄" : "No record";
   }
   if (lang === "zh" || lang === "zh-hant") {
-    return `${value} 个会话`;
+    return `${value} ${lang === "zh" ? "个会话" : "個工作階段"}`;
   }
   return `${value} session${value === 1 ? "" : "s"}`;
 }
@@ -736,7 +749,7 @@ function formatAverageTokenRate(value: number | undefined, lang: DashboardState[
   if (value == null || !Number.isFinite(value) || value <= 0) {
     return lang === "zh" ? "暂无记录" : lang === "zh-hant" ? "暫無記錄" : "No record";
   }
-  return `${(value / 1_000).toFixed(2)}K Token/s`;
+  return value < 1_000 ? `${Number(value.toPrecision(3))} Token/s` : `${(value / 1_000).toFixed(2)}K Token/s`;
 }
 
 function formatLifetimeTokenUsage(
@@ -793,9 +806,9 @@ function resolveAccountNameCopyLabel(lang: DashboardState["lang"]): string {
   return "Copy account name";
 }
 
-function CardDetailRow(props: { label: string; value: string; title?: string; color?: string }) {
+function CardDetailRow(props: { label: string; value: string; title?: string; color?: string; source?: string }) {
   return (
-    <div class="saved-detail-row">
+    <div class={props.source ? "saved-detail-row saved-detail-stat" : "saved-detail-row"}>
       <span class="saved-detail-label">{props.label}:</span>
       <span
         class="saved-detail-value"
@@ -804,6 +817,7 @@ function CardDetailRow(props: { label: string; value: string; title?: string; co
       >
         {props.value}
       </span>
+      {props.source ? <span class="saved-stat-source">{props.source}</span> : null}
     </div>
   );
 }

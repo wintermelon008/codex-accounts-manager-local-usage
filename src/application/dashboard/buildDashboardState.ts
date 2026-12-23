@@ -24,7 +24,7 @@ import { getActiveManagerIntegrationHost } from "../../integrations";
 import { isQuotaCountdownStartAvailable } from "../accounts/quotaCountdown";
 import { isFreePlanType, resolveLongQuotaLabel } from "../../utils/quotaLabels";
 import { runWithConcurrencyLimit } from "../../utils/concurrency";
-import { accountConcurrencyTracker, getPersistedAccountConcurrencySnapshot } from "../accounts/accountConcurrency";
+import { resolveAccountConcurrencySnapshot } from "../accounts/accountConcurrency";
 import {
   clearSeamlessSwitchPriority,
   getSeamlessSwitchPriority,
@@ -194,6 +194,9 @@ function mapAccount(
     : (viewState?.dismissedHealth ?? isHealthDismissed(account, health));
   const automationState = viewState?.automationState;
   const tokenUsage = virtual ? undefined : resolveAccountTokenUsage(account, accountTokenUsage);
+  const concurrency = virtual
+    ? undefined
+    : resolveAccountConcurrencySnapshot(account, accountTokenUsage?.hourlyActivityByAccount?.[account.id]);
   const lifetimeTokenUsage = virtual ? undefined : resolveAccountLifetimeTokenUsage(account, accountTokenUsage);
   const subscription = virtual
     ? { text: "", title: "" }
@@ -236,8 +239,11 @@ function mapAccount(
     addedAtLabel: formatAddedAt(account.createdAt, copy.never),
     accountTimeLabel: formatAddedAt(account.registrationAt ?? account.importedAt ?? account.createdAt, copy.never),
     accountTimeSource: account.registrationAt == null ? "import" : "registration",
-    maxConcurrency: resolveAccountConcurrencySnapshot(account)?.max,
-    averageTokenRate: resolveAccountConcurrencySnapshot(account)?.averageTokenRate,
+    maxConcurrency: concurrency?.max,
+    maxConcurrencySource: concurrency?.maxConcurrencySource,
+    averageTokenRate: concurrency?.averageTokenRate,
+    averageTokenRateSource: concurrency?.averageTokenRateSource,
+    activityRefreshAt: concurrency?.nextChangeAt,
     statusColor: virtual
       ? "var(--accent-blue)"
       : isAccountInvalid(health.kind)
@@ -351,13 +357,6 @@ export function resolveAccountUsageSources(
     },
     ...remote
   ];
-}
-
-function resolveAccountConcurrencySnapshot(account: CodexAccountRecord) {
-  if (account.concurrencyWindows) {
-    return getPersistedAccountConcurrencySnapshot(account);
-  }
-  return accountConcurrencyTracker.get(account.id);
 }
 
 function normalizeDashboardEmail(value: string | undefined): string | undefined {

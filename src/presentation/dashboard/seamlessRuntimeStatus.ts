@@ -58,6 +58,7 @@ function mapRuntimeStatus(status: HotSwitchStatus, checkedAt: number): Dashboard
     state,
     checkedAt,
     runtimeProtocolVersion: status.runtimeProtocolVersion,
+    liveTokenProgress: status.liveTokenProgress === true && status.attributionActive,
     expectedRuntimeProtocolVersion: HOT_SWITCH_RUNTIME_PROTOCOL_VERSION,
     runtimeOwner: status.runtimeOwner,
     providerKind: status.providerKind,

@@ -1,11 +1,14 @@
-import { followerHome, isFollower, personalIdeHome } from "../codex/followerHome";
+import { ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS } from "../utils/quotaWindows";
+export { ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS } from "../utils/quotaWindows";
+import { activeIdeHome, followerHome, isFollower, personalIdeHome } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
 import { isFollowerDirectory } from "../codex/ideCli";
-import { createReadStream, existsSync, promises as fs } from "node:fs";
+import { createReadStream, existsSync, promises as fs, watch } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import type { CodexAccountRecord } from "../core/types";
+import type { CodexAccountRecord, AccountActivityTurn } from "../core/types";
+import { mergeScannedConcurrency, scanConcurrency, ScannedTurn, type MeasuredTurn } from "./sessionConcurrency";
 import type {
   DashboardAccountLifetimeTokenUsageViewModel,
   DashboardLocalUsageBucketModelViewModel,
@@ -28,8 +31,8 @@ export const LOCAL_USAGE_SCAN_LEASE_MS = 60 * 1000;
 export const ACCOUNT_TOKEN_USAGE_RETENTION_DAYS = 31;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-// v9 mixed daily rows from whichever profile happened to be selected during
-// each scan. Rebuild those ranges from the logs, including on a warm upgrade.
+// v9 could reflect only the selected profile. Keep it as a historical
+// fallback for dates whose original rollouts are no longer available.
 const PREVIOUS_LOCAL_USAGE_CACHE = "local-usage-analytics-v9.json";
 const CACHE_SCHEMA_VERSION = 10;
 export const LOCAL_USAGE_CACHE_FILE_NAME = `local-usage-analytics-v${CACHE_SCHEMA_VERSION}.json`;
@@ -52,12 +55,8 @@ const MAX_USAGE_ATTRIBUTION_THREAD_ID_LENGTH = 256;
 // burst as a fallback boundary detector for those files.
 const SUBAGENT_INHERITED_HISTORY_DETECTION_WINDOW_MS = 1_000;
 const SUBAGENT_INHERITED_HISTORY_MIN_TOKEN_EVENTS = 16;
-// Legacy lookup callers can see the same quota reset boundary a few seconds
-// apart across adjacent token events. A real five-hour or long-term quota
-// reset is much farther away, so keep one minute of room for that jitter.
-export const ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS = 60;
 const LOCAL_USAGE_EVENT_MARKER =
-  /"type"\s*:\s*"(?:session_meta|turn_context|token_count|inter_agent_communication_metadata|task_started)"/;
+  /"type"\s*:\s*"(?:session_meta|turn_context|token_count|inter_agent_communication_metadata|task_started|task_complete|turn_aborted)"/;
 const ZONED_DATE_TIME_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
 
 type ZonedDateTimeParts = {
@@ -92,6 +91,7 @@ export type AccountTokenUsageSnapshot = {
   calculatedAt?: number;
   nextRefreshAt?: number;
   windowsByAccount: Record<string, AccountTokenUsageWindow[]>;
+  hourlyActivityByAccount?: Record<string, AccountActivityTurn[]>;
   /** Primary-window aggregates retained beyond the normal 31-day scan range. */
   lifetimeWindowsByAccount?: Record<string, AccountTokenUsageWindow[]>;
   lifetimeByAccount?: Record<string, DashboardAccountLifetimeTokenUsageViewModel>;
@@ -123,7 +123,10 @@ export type LocalUsageCombinedScanInput = LocalUsageScanInput & {
   followerProfiles?: ReadonlyMap<string, string>;
   profileRoot?: string;
   accountOnly?: boolean;
+  activityFiles?: ActivityFiles;
 };
+
+type ActivityFiles = Map<string, { size: number; modified: number; owner?: string; turns: MeasuredTurn[] }>;
 
 type SessionUsageAccount = Pick<CodexAccountRecord, "id" | "userId" | "accountId" | "credentialSync">;
 
@@ -195,11 +198,12 @@ type TokenUsageAdvance = {
 };
 
 type ScannedTokenUsage = {
+  turn?: ScannedTurn;
   usage: MutableTotals;
   timestamp: number;
   model: string;
   attributionAccountId?: string;
-  quotaWindows: Array<Pick<AccountTokenUsageWindow, "window" | "resetAt">>;
+  quotaWindows: Array<Pick<AccountTokenUsageWindow, "window" | "resetAt"> & { windowMinutes?: number }>;
   primaryQuotaWindow?: Pick<AccountTokenUsageWindow, "window" | "resetAt">;
   afterSubagentBoundary: boolean;
 };
@@ -221,6 +225,7 @@ export class LocalUsageAnalyticsService {
   private readonly combinedScanner: LocalUsageCombinedScanner;
   private readonly usageAttributionDirectory: string;
   private readonly backgroundRefreshEnabled: boolean;
+  private attemptedConcurrencyUpgrade = false;
   private enabledRanges: DashboardLocalUsageRange[];
 
   constructor(private readonly options: LocalUsageAnalyticsOptions) {
@@ -290,8 +295,9 @@ export class LocalUsageAnalyticsService {
     await this.syncSnapshotsFromCache();
 
     if (!this.snapshot) {
-      const upgrading =
-        this.options.rebuildLegacyCache && existsSync(path.join(this.options.globalStoragePath, PREVIOUS_LOCAL_USAGE_CACHE));
+      const upgrading = this.options.rebuildLegacyCache && !this.attemptedConcurrencyUpgrade &&
+        (!this.accountTokenUsage?.hourlyActivityByAccount || existsSync(path.join(this.options.globalStoragePath, PREVIOUS_LOCAL_USAGE_CACHE)));
+      if (upgrading) this.attemptedConcurrencyUpgrade = true;
       if (this.backgroundRefreshEnabled || upgrading) {
         void this.startRefresh(onRefreshed);
       }
@@ -306,6 +312,16 @@ export class LocalUsageAnalyticsService {
         ),
         accountTokenUsage: this.accountTokenUsage ?? createEmptyAccountTokenUsageSnapshot("loading", now)
       };
+    }
+
+    // Older warm caches contain token counts but no measured turn times.
+    // Keep serving the existing data while rebuilding it once under the shared lease.
+    if (
+      this.options.rebuildLegacyCache && !this.attemptedConcurrencyUpgrade &&
+      !this.accountTokenUsage?.hourlyActivityByAccount
+    ) {
+      this.attemptedConcurrencyUpgrade = true;
+      void this.startRefresh(onRefreshed, true);
     }
 
     if (isSnapshotFresh(this.snapshot, this.now())) {
@@ -348,6 +364,8 @@ export class LocalUsageAnalyticsService {
         return false;
       }
 
+      // v10 may already have been populated with zeroes by an older upgrade.
+      const history = this.snapshot ?? (await this.readLegacyHistory());
       const cachedCalculatedAt = cache.snapshot.calculatedAt ?? Number.NEGATIVE_INFINITY;
       const currentCalculatedAt = this.snapshot?.calculatedAt ?? Number.NEGATIVE_INFINITY;
       if (this.snapshot && cachedCalculatedAt <= currentCalculatedAt) {
@@ -355,7 +373,7 @@ export class LocalUsageAnalyticsService {
       }
 
       this.snapshot = {
-        ...cache.snapshot,
+        ...restoreHistoricalDays(cache.snapshot, history, this.now()),
         isRefreshing: false
       };
       this.cacheCoverage = cache.coverage;
@@ -445,7 +463,58 @@ export class LocalUsageAnalyticsService {
     }
   }
 
-  private async scanUsage(periodDays: number, accountOnly = false): Promise<LocalUsageSnapshots> {
+  // A follower or an older runtime may not send live token events. Only
+  // watch the selected profile while the Dashboard actually needs this path.
+  watchActivity(onChanged: () => void): { dispose(): void } | undefined {
+    const home = activeIdeHome();
+    const root = this.options.sessionsPath ?? (home ? path.join(home, "sessions") : defaultSessionsPath(this.options.globalStoragePath));
+    if (!existsSync(root)) return undefined;
+    const files: ActivityFiles = new Map();
+    let stopped = false;
+    let busy = false;
+    let dirty = false;
+    let timer: NodeJS.Timeout | undefined;
+    const schedule = () => {
+      if (stopped) return;
+      dirty = true;
+      if (busy || timer) return;
+      timer = setTimeout(async () => {
+        timer = undefined;
+        busy = true;
+        dirty = false;
+        try {
+          const result = await this.scanUsage(1, true, files);
+          if (stopped) return;
+          const current = this.accountTokenUsage ?? createEmptyAccountTokenUsageSnapshot("ready", this.now());
+          const next = mergeScannedConcurrency(current.hourlyActivityByAccount, result.accountTokenUsage.hourlyActivityByAccount);
+          if (JSON.stringify(next) !== JSON.stringify(current.hourlyActivityByAccount)) {
+            this.accountTokenUsage = { ...current, hourlyActivityByAccount: next };
+            onChanged();
+          }
+        } catch (error) {
+          console.warn("[codexAccounts] live activity scan failed", error);
+        } finally {
+          busy = false;
+          if (dirty) schedule();
+        }
+      }, 350);
+      timer.unref?.();
+    };
+    const watcher = watch(root, { recursive: true, persistent: false }, (_, name) => {
+      if (!name || name.endsWith(".jsonl")) schedule();
+    });
+    const dispose = () => {
+      stopped = true;
+      watcher.close();
+      if (timer) clearTimeout(timer);
+      files.clear();
+    };
+    watcher.once("error", dispose);
+    schedule();
+    return { dispose };
+  }
+
+  private async scanUsage(periodDays: number, accountOnly = false, activityFiles?: ActivityFiles): Promise<LocalUsageSnapshots> {
     // Live sync membership determines attribution for account cards and peers.
     // A local total does not depend on the current login or membership.
     const accounts = (await this.options.listAccounts?.()) ?? [];
@@ -461,6 +530,7 @@ export class LocalUsageAnalyticsService {
       sessionsPath: this.options.sessionsPath ?? defaultSessionsPath(this.options.globalStoragePath),
       followerProfiles,
       profileRoot: this.options.globalStoragePath,
+      ...(activityFiles && { activityFiles }),
       accountOnly,
       periodDays,
       shortPeriodDays: LOCAL_USAGE_SHORT_PERIOD_DAYS,
@@ -473,8 +543,14 @@ export class LocalUsageAnalyticsService {
 
   private async scanAndPersist(): Promise<void> {
     const period = this.resolveScanPeriodDays();
-    const scanned = await this.scanUsage(this.snapshot ? period : Math.max(period, await this.legacyPeriodDays()));
-    const snapshot = mergeLocalUsageSnapshots(this.snapshot, scanned.localUsage, this.timeZone, this.now());
+    const history = this.snapshot ?? (await this.readLegacyHistory());
+    const days = this.snapshot
+      ? period
+      : Math.max(period, Math.min(history?.periodDays ?? 0, LOCAL_USAGE_DAILY_RETENTION_DAYS));
+    const scanned = await this.scanUsage(days);
+    const now = this.now();
+    const merged = mergeLocalUsageSnapshots(this.snapshot, scanned.localUsage, this.timeZone, now);
+    const snapshot = restoreHistoricalDays(merged, history, now);
 
     await this.syncSnapshotsFromCache();
     if (
@@ -581,20 +657,23 @@ export class LocalUsageAnalyticsService {
     return path.join(this.options.globalStoragePath, LOCAL_USAGE_SCAN_LEASE_FILE_NAME);
   }
 
-  // Reuse only the length of the previous history, never its per-profile
-  // totals. A short daemon refresh can be the first writer after upgrading.
-  private async legacyPeriodDays(): Promise<number> {
+  private async readLegacyHistory(): Promise<DashboardLocalUsageViewModel | undefined> {
     try {
       const raw = await fs.readFile(path.join(this.options.globalStoragePath, PREVIOUS_LOCAL_USAGE_CACHE), "utf8");
       const previous = asRecord(JSON.parse(raw));
-      const days = asRecord(previous?.["snapshot"])?.["periodDays"];
-      if (previous?.["schemaVersion"] === 9 && typeof days === "number" && Number.isSafeInteger(days)) {
-        return Math.min(days, LOCAL_USAGE_DAILY_RETENTION_DAYS);
+      const snapshot = previous?.["snapshot"];
+      if (
+        previous?.["schemaVersion"] === 9 &&
+        isUsageSnapshot(snapshot) &&
+        snapshot.timeZone === this.timeZone &&
+        Number.isSafeInteger(snapshot.periodDays)
+      ) {
+        return snapshot;
       }
     } catch {
-      // A missing or damaged legacy cache does not prevent a fresh scan.
+      // The current cache and new log scans remain usable without an older cache.
     }
-    return 0;
+    return undefined;
   }
 
   private resolveScanPeriodDays(): number {
@@ -627,7 +706,8 @@ export async function scanLocalUsageAndAccountTokenUsage(
     indexSessionUsageAccounts(input.sessionAccounts ?? []),
     input.followerProfiles,
     input.profileRoot,
-    input.accountOnly
+    input.accountOnly,
+    input.activityFiles
   );
 }
 
@@ -637,10 +717,12 @@ async function scanLocalUsageSessionsInternal(
   sessionAccounts?: ReadonlyMap<string, string | null>,
   followerProfiles: ReadonlyMap<string, string> = new Map(),
   profileRoot?: string,
-  accountOnly = false
+  accountOnly = false,
+  activityFiles?: ActivityFiles
 ): Promise<LocalUsageSnapshots> {
   const shortPeriodDays = Math.max(1, Math.floor(input.shortPeriodDays ?? LOCAL_USAGE_SHORT_PERIOD_DAYS));
   const empty = createEmptySnapshot("unavailable", input.periodDays, input.timeZone, input.now, shortPeriodDays);
+  const measuredTurns: MeasuredTurn[] = [];
   const accountUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
   const accountLifetimeUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
   const tracksAccountUsage = attribution.recordCount > 0 || Boolean(sessionAccounts?.size) || followerProfiles.size > 0;
@@ -696,6 +778,16 @@ async function scanLocalUsageSessionsInternal(
     }
   }
   for (const { file, source } of files) {
+    // Dashboard fallback scans keep only turn metadata. Unchanged logs do
+    // not need to be parsed again when another session appends an event.
+    const revision = activityFiles ? await fs.stat(file).catch(() => undefined) : undefined;
+    const cached = activityFiles?.get(file);
+    if (cached && revision && cached.owner === source.owner &&
+        cached.size === revision.size && cached.modified === revision.mtimeMs) {
+      for (const item of cached.turns) measuredTurns.push(item);
+      continue;
+    }
+    const firstTurn = measuredTurns.length;
     let currentModel = UNKNOWN_MODEL;
     let fileHasLocalUsage = false;
     let firstSessionMetaSeen = false;
@@ -703,6 +795,8 @@ async function scanLocalUsageSessionsInternal(
     let shouldCountUsage = true;
     let isSpawnedSubagent = false;
     let sawTaskStarted = false;
+    let turn: ScannedTurn | undefined;
+    let ephemeral = false;
     let subagentUsageBoundaryReached = false;
     let subagentStartupAt: number | undefined;
     let subagentStartupTokenEvents = 0;
@@ -721,6 +815,8 @@ async function scanLocalUsageSessionsInternal(
       const includesShortUsage = observation.timestamp >= shortUsageStartAt;
       const includesAccountUsage = tracksAccountUsage && observation.timestamp >= oldestAccountUsageTimestamp;
 
+      observation.turn?.observe(observation.attributionAccountId, observation.usage.totalTokens, observation.timestamp);
+      if (activityFiles) return;
       if (includesAccountUsage && observation.attributionAccountId && observation.quotaWindows.length > 0) {
         addAccountTokenUsage(
           accountUsageWindows,
@@ -811,6 +907,7 @@ async function scanLocalUsageSessionsInternal(
             if (personal && sessionAccounts?.size && ![...sessionThreadIds].some((id) => attribution.byThread.has(id))) {
               sessionAccountId = resolveSessionUsageAccount(payload, sessionAccounts);
             }
+            ephemeral = payload["ephemeral"] === true;
             isSpawnedSubagent = isSpawnedSubagentSession(payload);
             shouldCountUsage = !isSpawnedSubagent;
             if (isSpawnedSubagent) {
@@ -834,6 +931,24 @@ async function scanLocalUsageSessionsInternal(
 
         if (event["type"] === "event_msg" && payload["type"] === "task_started") {
           sawTaskStarted = true;
+          const start = timestampFromEvent(event["timestamp"]);
+          const thread = sessionThreadIds.values().next().value;
+          const copied = mirrored?.some((range) => lineNumber >= range.start && lineNumber <= range.end);
+          turn = !ephemeral && !copied && thread && start != null && start >= oldestAccountUsageTimestamp && start < input.now
+            ? new ScannedTurn(thread, readBoundedString(payload["turn_id"], 256), start)
+            : undefined;
+          continue;
+        }
+
+        if (event["type"] === "event_msg" && (payload["type"] === "task_complete" || payload["type"] === "turn_aborted")) {
+          const end = timestampFromEvent(event["timestamp"]);
+          if (
+            turn && end != null && end <= input.now && turn.turnId === readBoundedString(payload["turn_id"], 256) &&
+            !mirrored?.some((range) => lineNumber >= range.start && lineNumber <= range.end)
+          ) {
+            measuredTurns.push({ turn, end });
+          }
+          turn = undefined;
           continue;
         }
 
@@ -890,6 +1005,7 @@ async function scanLocalUsageSessionsInternal(
         const window = includesAccountUsage && shared ? routing.windows.find((w) => w.at <= timestamp) : undefined;
         const sharedOwner = window?.profile ? routing.accounts.get(window.profile) : undefined;
         const observation: ScannedTokenUsage = {
+          turn,
           usage,
           timestamp,
           model,
@@ -965,6 +1081,14 @@ async function scanLocalUsageSessionsInternal(
       continue;
     }
 
+    if (turn && turn.lastTokenAt > turn.start) {
+      measuredTurns.push({ turn, end: turn.lastTokenAt });
+    }
+    if (activityFiles && revision && revision.mtimeMs <= input.now) {
+      activityFiles.set(file, {
+        size: revision.size, modified: revision.mtimeMs, owner: source.owner, turns: measuredTurns.slice(firstTurn)
+      });
+    }
     if (fileHasLocalUsage) {
       sourceFiles.add(file);
     }
@@ -996,12 +1120,15 @@ async function scanLocalUsageSessionsInternal(
   );
   return {
     localUsage,
-    accountTokenUsage: createAccountTokenUsageSnapshot(
-      attributedEventCount > 0 || attribution.recordCount > 0 ? "ready" : "unavailable",
-      accountUsageWindows,
-      accountLifetimeUsageWindows,
-      input.now
-    )
+    accountTokenUsage: {
+      ...createAccountTokenUsageSnapshot(
+        attributedEventCount > 0 || attribution.recordCount > 0 ? "ready" : "unavailable",
+        accountUsageWindows,
+        accountLifetimeUsageWindows,
+        input.now
+      ),
+      hourlyActivityByAccount: scanConcurrency(measuredTurns)
+    }
   };
 }
 
@@ -1222,6 +1349,76 @@ function createEmptySnapshot(
     })),
     byModel: [],
     byDayAndModel: []
+  };
+}
+
+/**
+ * The scan emits a row even for dates with no readable logs. A day and its
+ * model breakdown are one observation. Only restore a complete historical day
+ * if it covers every currently observed model and counter, never sum the two.
+ * Recent dates have live three-hour buckets and remain owned by the new scan.
+ */
+export function restoreHistoricalDays(
+  current: DashboardLocalUsageViewModel,
+  history: DashboardLocalUsageViewModel | undefined,
+  now: number
+): DashboardLocalUsageViewModel {
+  if (!history || history.status !== "ready" || history.timeZone !== current.timeZone) return current;
+  if (new Set(history.byDay.map((row) => row.date)).size !== history.byDay.length) return current;
+
+  const today = dateKey(now, current.timeZone);
+  const oldest = shiftDateKey(today, 1 - LOCAL_USAGE_DAILY_RETENTION_DAYS);
+  const recent = shiftDateKey(today, 1 - LOCAL_USAGE_SHORT_PERIOD_DAYS);
+  const fields = Object.keys(emptyTotals()) as (keyof DashboardLocalUsageTokenTotals)[];
+  const days = new Map(current.byDay.map((row) => [row.date, row]));
+  const restored = new Set<string>();
+  const groupModels = (rows: DashboardLocalUsageDayModelViewModel[]) => {
+    const grouped = new Map<string, DashboardLocalUsageDayModelViewModel[]>();
+    for (const row of rows) {
+      const models = grouped.get(row.date) ?? [];
+      models.push(row);
+      grouped.set(row.date, models);
+    }
+    return grouped;
+  };
+  const oldModels = groupModels(history.byDayAndModel);
+  const newModels = groupModels(current.byDayAndModel);
+  for (const day of history.byDay) {
+    const { date } = day;
+    if (date < oldest || date >= recent || !/^\d{4}-\d{2}-\d{2}$/u.test(date)) continue;
+    if (!Number.isSafeInteger(day.eventCount) || day.eventCount <= 0) continue;
+    const fresh = days.get(date);
+    if (day.totalTokens <= (fresh?.totalTokens ?? 0) || day.eventCount < (fresh?.eventCount ?? 0)) continue;
+    const rows = oldModels.get(date) ?? [];
+    const models = new Map(rows.map((row) => [row.model, row]));
+    const sum = sumUsageTotals(rows);
+    if (models.size !== rows.length) continue;
+    if (fields.some((key) => sum[key] !== day[key] || day[key] < (fresh?.[key] ?? 0))) continue;
+    if (rows.some((row) => fields.some((key) => !Number.isSafeInteger(row[key]) || row[key] < 0))) continue;
+    const covered = (newModels.get(date) ?? []).every((row) => {
+      const previous = models.get(row.model);
+      return previous && fields.every((key) => previous[key] >= row[key]);
+    });
+    if (!covered) continue;
+    days.set(date, day);
+    restored.add(date);
+  }
+  if (!restored.size) return current;
+
+  const byDay = [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const byDayAndModel = [
+    ...current.byDayAndModel.filter((row) => !restored.has(row.date)),
+    ...history.byDayAndModel.filter((row) => restored.has(row.date))
+  ].sort((a, b) => a.date.localeCompare(b.date) || b.totalTokens - a.totalTokens || a.model.localeCompare(b.model));
+  return {
+    ...current,
+    status: "ready",
+    periodDays: byDay.length,
+    byDay,
+    byDayAndModel,
+    total: sumUsageTotals(byDay),
+    eventCount: byDay.reduce((count, row) => count + row.eventCount, 0),
+    byModel: aggregateUsageModels(byDayAndModel)
   };
 }
 
@@ -1460,6 +1657,7 @@ function mergeAccountTokenUsageSnapshots(
   const serializedLifetimeWindows = serializeAccountUsageWindows(lifetimeWindowsByAccount);
   return {
     ...scanned,
+    hourlyActivityByAccount: mergeScannedConcurrency(previous?.hourlyActivityByAccount, scanned.hourlyActivityByAccount),
     isRefreshing: false,
     lifetimeWindowsByAccount: serializedLifetimeWindows,
     lifetimeByAccount: aggregateAccountLifetimeUsage(serializedLifetimeWindows)
@@ -1638,7 +1836,7 @@ function findLatestAttributionBefore(
 
 function readTokenUsageQuotaWindows(
   payload: Record<string, unknown>
-): Array<Pick<AccountTokenUsageWindow, "window" | "resetAt">> {
+): Array<Pick<AccountTokenUsageWindow, "window" | "resetAt"> & { windowMinutes?: number }> {
   const info = asRecord(payload["info"]);
   const rateLimits =
     asRecord(payload["rate_limits"]) ??
@@ -1678,7 +1876,7 @@ function readTokenUsageQuotaWindows(
 
 function classifyTokenUsageQuotaWindows(
   candidates: readonly TokenUsageQuotaWindowCandidate[]
-): Array<Pick<AccountTokenUsageWindow, "window" | "resetAt">> {
+): Array<Pick<AccountTokenUsageWindow, "window" | "resetAt"> & { windowMinutes?: number }> {
   if (candidates.length === 0) {
     return [];
   }
@@ -1690,7 +1888,8 @@ function classifyTokenUsageQuotaWindows(
     return [
       {
         window: classifyQuotaWindowByDuration(candidate.windowMinutes) ?? candidate.fallbackWindow,
-        resetAt: candidate.resetAt
+        resetAt: candidate.resetAt,
+        windowMinutes: candidate.windowMinutes
       }
     ];
   }
@@ -1708,7 +1907,7 @@ function classifyTokenUsageQuotaWindows(
   return candidates.map((candidate) => {
     const classified = assigned.get(candidate);
     if (classified) {
-      return { window: classified, resetAt: candidate.resetAt };
+      return { window: classified, resetAt: candidate.resetAt, windowMinutes: candidate.windowMinutes };
     }
 
     const fallback = !usedWindows.has(candidate.fallbackWindow)
@@ -1717,7 +1916,7 @@ function classifyTokenUsageQuotaWindows(
         ? "weekly"
         : "hourly";
     usedWindows.add(fallback);
-    return { window: fallback, resetAt: candidate.resetAt };
+    return { window: fallback, resetAt: candidate.resetAt, windowMinutes: candidate.windowMinutes };
   });
 }
 

@@ -21,6 +21,7 @@ export type HotSwitchLongTurnPolicy = "defer" | "interrupt" | "interruptAndConti
 
 export type HotSwitchStatus = {
   runtimeProtocolVersion: number;
+  liveTokenProgress?: boolean;
   availabilityRuntimeId?: string;
   ready: boolean;
   initializeResponseReceived: boolean;
@@ -535,12 +536,7 @@ export class CodexHotSwitchBridge {
       }
       const result = accountConcurrencyTracker.record(activity);
       if (result.changed) {
-        this.onAccountConcurrencyChanged(
-          result.accountId && result.accountId !== activity.accountId
-            ? { ...activity, accountId: result.accountId }
-            : activity,
-          result.snapshot
-        );
+        this.onAccountConcurrencyChanged(result.activity, result.snapshot);
       }
       this.writeResponse(socket, message.id, {
         result: { ok: true, ...(result.snapshot ? { snapshot: result.snapshot } : {}) }
@@ -763,6 +759,7 @@ function readAccountSessionActivity(params: Record<string, unknown> | undefined)
     sessionId,
     accountId,
     active: params["active"],
+    sampleId: readBoundedString(params["sampleId"], 64),
     ...(tokens !== undefined ? { tokens } : {}),
     ...(durationMs !== undefined ? { durationMs } : {})
   };

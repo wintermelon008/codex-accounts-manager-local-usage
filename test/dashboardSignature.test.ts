@@ -135,6 +135,19 @@ function createState(overrides?: {
 }
 
 describe("buildDashboardStateSignature", () => {
+  it("publishes a changed source even when the metric values are unchanged", () => {
+    const state = createState();
+    const account = state.accounts[0]!;
+    account.maxConcurrency = 1;
+    account.averageTokenRate = 120;
+    const before = buildDashboardStateSignature(state);
+    account.maxConcurrencySource = { period: "previous", window: "hourly", windowMinutes: 60 };
+    const afterPeak = buildDashboardStateSignature(state);
+    expect(afterPeak).not.toBe(before);
+    account.averageTokenRateSource = { period: "previous", window: "hourly", windowMinutes: 60 };
+    expect(buildDashboardStateSignature(state)).not.toBe(afterPeak);
+  });
+
   it("changes when reset credits expiry changes", () => {
     const before = buildDashboardStateSignature(createState({ resetCreditsAvailable: 1 }));
     const after = buildDashboardStateSignature(

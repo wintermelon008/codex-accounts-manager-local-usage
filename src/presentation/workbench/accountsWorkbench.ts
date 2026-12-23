@@ -112,7 +112,6 @@ import { persistOAuthAccount } from "../../application/accounts/oauthImport";
 import { SessionHub, resolveSessionRegistryPath } from "../../sessions";
 import {
   accountConcurrencyTracker,
-  updatePersistedAccountConcurrencyWindows,
   type AccountConcurrencySnapshot,
   type AccountSessionActivity
 } from "../../application/accounts/accountConcurrency";
@@ -882,16 +881,7 @@ export class AccountsWorkbench {
     snapshot?: AccountConcurrencySnapshot
   ): void {
     this.accountConcurrencyPersistenceQueue = this.accountConcurrencyPersistenceQueue
-      .then(async () => {
-        const account = await this.repo.getAccount(activity.accountId);
-        if (!account) {
-          return;
-        }
-        const concurrencyWindows = updatePersistedAccountConcurrencyWindows(account, activity, snapshot);
-        if (concurrencyWindows) {
-          await this.repo.updateConcurrencyWindows(account.id, concurrencyWindows);
-        }
-      })
+      .then(() => this.repo.recordAccountActivity(activity, snapshot))
       .then(() => refreshQuotaSummaryPanel())
       .catch((error: unknown) => {
         console.warn(`[codexAccounts] failed to persist account concurrency statistics: ${getErrorMessage(error)}`);

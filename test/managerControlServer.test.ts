@@ -80,7 +80,9 @@ describe("ManagerControlServer", () => {
       registrationAt: 1_700_000_000_000,
       importedAt: 1_700_000_100_000,
       maxConcurrency: 3,
+      maxConcurrencySource: { period: "current", windowMinutes: 60 },
       averageTokenRate: 10,
+      averageTokenRateSource: { period: "current", windowMinutes: 60 },
       windowTotalTokens: 600,
       windowTotalDurationMs: 60_000
     });
@@ -342,6 +344,10 @@ describe("ManagerControlServer", () => {
 
     await report({ sessionId: "session-1", accountId: "account-1", active: true });
     await report({ sessionId: "session-2", accountId: "account-1", active: true });
+    await report({ sessionId: "session-1", accountId: "account-1", active: true, tokens: 90, durationMs: 3_000 });
+    expect(accountConcurrencyTracker.get("account-1")).toMatchObject({
+      current: 2, max: 2, averageTokenRate: 30, totalTokens: 90, totalDurationMs: 3_000
+    });
     await report({ sessionId: "session-1", accountId: "account-1", active: false, tokens: 100, durationMs: 10_000 });
     await report({ sessionId: "session-2", accountId: "account-1", active: false, tokens: 300, durationMs: 30_000 });
 
@@ -352,7 +358,7 @@ describe("ManagerControlServer", () => {
       totalDurationMs: 40_000,
       averageTokenRate: 10
     });
-    expect(changes).toHaveLength(4);
+    expect(changes).toHaveLength(5);
   });
 });
 
@@ -460,16 +466,10 @@ function createServer(
             },
             registrationAt: 1_700_000_000_000,
             importedAt: 1_700_000_100_000,
-            concurrencyWindows: [
-              {
-                window: "hourly" as const,
-                resetAt: 2_000_000_000,
-                windowMinutes: 300,
-                maxConcurrency: 3,
-                totalTokens: 600,
-                totalDurationMs: 60_000
-              }
-            ],
+            hourlyActivity: ["a", "b", "c"].map((id) => {
+              const end = Date.now() - 1000;
+              return { id, session: id, start: end - 20_000, end, totalTokens: 200, samples: [[end, 200] as [number, number]] };
+            }),
             createdAt: Date.now(),
             updatedAt: Date.now()
           },

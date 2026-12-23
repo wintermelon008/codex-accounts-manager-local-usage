@@ -1,8 +1,8 @@
 {
   "name": "codex-account-manager",
-  "displayName": "0.1.22-l1",
+  "displayName": "0.1.22-l2",
   "description": "Manage Codex accounts in VS Code, isolate local profiles, and monitor quota and shared usage.",
-  "version": "0.1.22-l1",
+  "version": "0.1.22-l2",
   "publisher": "wintermelon",
   "icon": "media/accounts.png",
   "license": "MIT",

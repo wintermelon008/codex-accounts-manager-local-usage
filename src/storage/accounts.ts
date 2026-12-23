@@ -92,7 +92,11 @@ import {
 import type { CodexAccountSharingInfo } from "../core/types";
 import { fetchRemoteAccountProfile } from "../services/profile";
 import { clearQuotaCacheForAccount } from "../services/quota";
-import { prunePersistedAccountConcurrencyWindows } from "../application/accounts/accountConcurrency";
+import {
+  recordHourlyActivity,
+  type AccountConcurrencySnapshot,
+  type AccountSessionActivity
+} from "../application/accounts/accountConcurrency";
 import {
   clearSubscriptionRetryPending,
   fetchSubscriptionStatus,
@@ -1830,7 +1834,6 @@ export class AccountsRepository {
         updatedSubscriptionActiveUntil,
         now
       });
-      account.concurrencyWindows = prunePersistedAccountConcurrencyWindows(account);
       const storedTokens = updatedTokens ?? (await this.secretStore.getTokens(accountId));
       const previousStoredAccountId = storedTokens?.accountId;
       if (storedTokens) {
@@ -1901,19 +1904,21 @@ export class AccountsRepository {
     });
   }
 
-  async updateConcurrencyWindows(
-    accountId: string,
-    concurrencyWindows: NonNullable<CodexAccountRecord["concurrencyWindows"]>
-  ): Promise<void> {
-    const index = await this.readIndex();
-    const account = index.accounts.find((item) => item.id === accountId);
-    if (!account || isSub2ApiAccount(account)) {
-      return;
-    }
+  async recordAccountActivity(activity: AccountSessionActivity, snapshot?: AccountConcurrencySnapshot): Promise<void> {
+    const observedAt = activity.observedAt ?? Date.now();
+    // Serialize the read/modify/write with quota refreshes and other windows.
+    await this.withAccountTokenWriteLease(activity.accountId, async () => {
+      await this.flushPendingSave({ throwOnError: true });
+      this.invalidateIndexCache();
+      const index = await this.readIndex();
+      const account = index.accounts.find((item) => item.id === activity.accountId);
+      if (!account || isSub2ApiAccount(account)) return;
 
-    account.concurrencyWindows = concurrencyWindows;
-    account.updatedAt = Date.now();
-    this.writeIndex(index);
+      account.hourlyActivity = recordHourlyActivity(account.hourlyActivity, activity, observedAt, snapshot?.current);
+      account.updatedAt = Date.now();
+      this.writeIndex(index);
+      await this.flushPendingSave({ throwOnError: true });
+    });
   }
 
   /** Persist redacted background OAuth refresh diagnostics without touching secrets. */

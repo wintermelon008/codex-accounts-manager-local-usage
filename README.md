@@ -6,7 +6,7 @@
 
 面向 VS Code 的多 Codex 账号管理扩展：导入或 OAuth 添加账号、查看配额、切换当前 `auth.json`，并提供本机用量、实验性无感切号和可选的本地集成。
 
-> 这是本仓库的独立本地版本。本文说明的是 `0.1.22-l1` 本地稳定版。
+> 这是本仓库的独立本地版本。本文说明的是 `0.1.22-l2` 本地稳定版。
 
 ### 账号级环境隔离与单条对话分享
 
@@ -40,7 +40,7 @@
 
 ## 三分钟开始
 
-1. 从 [0.1.22-l1 发布页](https://github.com/wintermelon008/codex-accounts-manager-local-usage/releases/tag/0.1.22-l1) 下载并安装适用于当前平台的 VSIX。
+1. 安装适用于当前平台的 `0.1.22-l2` 本地 VSIX。
 2. 从命令面板运行 `Codex Accounts: Add Account via OAuth`，或 `Codex Accounts: Import Current auth.json`。
 3. 运行 `Codex Accounts: Show Quota Summary`，在 Dashboard 中刷新配额、切换账号和管理备份。
 
@@ -102,9 +102,9 @@
 
 ### 使用本地版本
 
-Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.22-l1-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
+Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.22-l2-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
 
-从本仓库获得 `codex-account-manager-<version>.vsix`（本地稳定版使用 `0.1.22-l1`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
+从本仓库获得 `codex-account-manager-<version>.vsix`（本地稳定版使用 `0.1.22-l2`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

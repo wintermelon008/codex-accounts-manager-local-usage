@@ -46,6 +46,8 @@ type PublishDashboardSnapshotParams = {
   postMessage: (message: DashboardHostMessage) => Thenable<boolean>;
   schedulePublishState: () => void;
   scheduleLocalUsageRefresh?: (nextRefreshAt: number) => void;
+  watchActivityIfNeeded?: (needed: boolean) => void;
+  scheduleActivityRefresh?: (at: number) => void;
   usageAnalytics?: LocalUsageAnalyticsService;
   accountSharing?: ManagerSharingController;
   hotSwitchRuntime?: HotSwitchRuntimeStatusSource;
@@ -82,6 +84,10 @@ export async function publishDashboardSnapshot(params: PublishDashboardSnapshotP
   if (params.isCurrent && !params.isCurrent()) {
     return undefined;
   }
+  params.watchActivityIfNeeded?.(!state.seamlessRuntime?.liveTokenProgress && state.seamlessRuntime?.providerKind !== "gateway");
+  // Expire observations even if the account is idle and no quota refresh occurs.
+  const nextActivity = state.accounts.reduce((at, account) => Math.min(at, account.activityRefreshAt ?? Infinity), Infinity);
+  params.scheduleActivityRefresh?.(nextActivity);
   if (getDashboardAccountOrder() === undefined) {
     setDashboardAccountOrder(state.accounts.map((account) => account.id));
   }
@@ -111,6 +117,8 @@ class DashboardPanelController {
   private webviewReady = false;
   private publishTimer: NodeJS.Timeout | undefined;
   private runtimeStatusTimer: NodeJS.Timeout | undefined;
+  private activityTimer: NodeJS.Timeout | undefined;
+  private activityWatcher?: { dispose(): void };
   private lastPublishedStateSignature: string | undefined;
   private publishRevision = 0;
   private usageAnalytics: LocalUsageAnalyticsService | undefined;
@@ -151,6 +159,10 @@ class DashboardPanelController {
           clearInterval(this.runtimeStatusTimer);
           this.runtimeStatusTimer = undefined;
         }
+        clearTimeout(this.activityTimer);
+        this.activityTimer = undefined;
+        this.activityWatcher?.dispose();
+        this.activityWatcher = undefined;
         this.oauth.dispose();
         this.configWatcher?.dispose();
         this.configWatcher = undefined;
@@ -270,6 +282,13 @@ class DashboardPanelController {
       postMessage: (message) => this.panel!.webview.postMessage(message),
       schedulePublishState: () => this.schedulePublishState(),
       usageAnalytics: this.getUsageAnalytics(),
+      watchActivityIfNeeded: (needed) => this.watchActivityIfNeeded(needed),
+      scheduleActivityRefresh: (at) => {
+        clearTimeout(this.activityTimer);
+        if (!Number.isFinite(at)) return;
+        this.activityTimer = setTimeout(() => this.schedulePublishState(), Math.max(100, at - Date.now()));
+        this.activityTimer.unref?.();
+      },
       accountSharing: this.accountSharing,
       hotSwitchRuntime: this.hotSwitchRuntime,
       lastPublishedStateSignature: this.lastPublishedStateSignature,
@@ -385,11 +404,26 @@ class DashboardPanelController {
     await this.panel.webview.postMessage({ type: "dashboard:threadShareStatus", status } satisfies DashboardHostMessage);
   }
 
+  private watchActivityIfNeeded(needed: boolean): void {
+    if (!needed || !this.panel || !this.webviewReady) {
+      this.activityWatcher?.dispose();
+      this.activityWatcher = undefined;
+      return;
+    }
+    try {
+      this.activityWatcher ??= this.getUsageAnalytics().watchActivity(() => this.schedulePublishState());
+    } catch (error) {
+      console.warn("[codexAccounts] cannot watch session activity", error);
+    }
+  }
+
   private async publishRuntimeStatus(): Promise<void> {
     if (!this.panel || !this.webviewReady || !this.hotSwitchRuntime) {
       return;
     }
     const runtime = await readDashboardSeamlessRuntime(this.hotSwitchRuntime);
+    if (!this.panel || !this.webviewReady) return;
+    this.watchActivityIfNeeded(!runtime.liveTokenProgress && runtime.providerKind !== "gateway");
     await this.panel.webview.postMessage({
       type: "dashboard:seamless-runtime",
       runtime
@@ -429,7 +463,7 @@ class DashboardPanelController {
     this.usageAnalytics ??= new LocalUsageAnalyticsService({
       globalStoragePath: getPrivateStatePaths(this.context).root,
       listAccounts: () => this.repo.listAccounts(),
-      // Replace an existing single-profile cache once. Normal Dashboard
+      // Upgrade old profile and concurrency caches once. Normal Dashboard
       // refreshes remain user-triggered.
       backgroundRefreshEnabled: false,
       rebuildLegacyCache: true

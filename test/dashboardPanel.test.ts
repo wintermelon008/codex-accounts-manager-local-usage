@@ -613,6 +613,19 @@ describe("publishDashboardSnapshot", () => {
     expect(scheduleLocalUsageRefresh).toHaveBeenCalledWith(localUsage.nextRefreshAt);
   });
 
+  it("schedules the first activity expiry even when no new events arrive", async () => {
+    const state = createState();
+    state.accounts = [{ ...state.accounts[0], activityRefreshAt: 1_800_000_000_000 }];
+    buildDashboardStateMock.mockResolvedValue(state);
+    backfillMissingResetCreditExpiriesMock.mockResolvedValue(false);
+    const scheduleActivityRefresh = vi.fn();
+    await publishDashboardSnapshot({
+      repo: {} as never, settingsStore: {} as never, logoUri: "logo", announcementsState: state.announcements,
+      setPanelTitle: vi.fn(), postMessage: vi.fn(async () => true), schedulePublishState: vi.fn(), scheduleActivityRefresh
+    });
+    expect(scheduleActivityRefresh).toHaveBeenCalledWith(1_800_000_000_000);
+  });
+
   it("uses the aggregate deadline for active refreshes and throttles overdue retries", () => {
     expect(getDashboardLocalUsageRefreshDelay(20_000, 15_000)).toBe(5_000);
     expect(getDashboardLocalUsageRefreshDelay(14_999, 15_000)).toBe(DASHBOARD_LOCAL_USAGE_MIN_REFRESH_DELAY_MS);

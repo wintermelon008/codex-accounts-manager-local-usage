@@ -1,5 +1,10 @@
 import { CodexAdditionalQuotaLimit, CodexCreditsSummary, CodexQuotaSummary } from "../core/types";
 
+// Legacy lookup callers can see the same quota reset boundary a few seconds
+// apart across adjacent token events. A real five-hour or long-term quota
+// reset is much farther away, so keep one minute of room for that jitter.
+export const ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS = 60;
+
 const MAX_HOURLY_WINDOW_MINUTES = 360;
 const MIN_WEEKLY_WINDOW_MINUTES = 1440;
 

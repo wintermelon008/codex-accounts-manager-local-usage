@@ -2,6 +2,8 @@ import * as http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type {
+  AccountMetricSource,
+  AccountActivityTurn,
   CodexAccountRecord,
   CodexAdditionalQuotaLimit,
   CodexQuotaSummary,
@@ -16,13 +18,13 @@ import type { AccountsRepository } from "../storage";
 import type { CodexExecProviderConfig, RuntimeAccountSwitchOptions, RuntimeAccountSwitchOutcome } from "../codex";
 import { SessionHub, type SessionKind, type SessionListFilter, type SessionRegistration, type SessionStatus } from "../sessions";
 import { normalizeLocalImportAccounts } from "./localImportProtocol";
-import type { LocalUsageAnalyticsService } from "../services/localUsageAnalytics";
+import type { LocalUsageAnalyticsService, LocalUsageSnapshots } from "../services/localUsageAnalytics";
 import type { DashboardLocalUsageDayModelViewModel, DashboardLocalUsageTokenTotals } from "../domain/dashboard/types";
 import type { DailyUsageRefreshStatus } from "../runtime/dailyUsageRefresh";
 import type { DaemonSharingView } from "../sharing/daemonSharingProtocol";
 import {
   accountConcurrencyTracker,
-  getPersistedAccountConcurrencySnapshot,
+  resolveAccountConcurrencySnapshot,
   type AccountConcurrencySnapshot,
   type AccountSessionActivity
 } from "../application/accounts/accountConcurrency";
@@ -69,7 +71,9 @@ export type ManagerControlAccount = {
   registrationAt?: number;
   importedAt?: number;
   maxConcurrency?: number;
+  maxConcurrencySource?: AccountMetricSource;
   averageTokenRate?: number;
+  averageTokenRateSource?: AccountMetricSource;
   windowTotalTokens?: number;
   windowTotalDurationMs?: number;
   lastQuotaAt?: number;
@@ -187,7 +191,7 @@ export type ManagerControlServerOptions = {
     configure(input: unknown): Promise<void>;
     dispatch(input: unknown): Promise<unknown>;
   };
-  onAccountConcurrencyChanged?: (activity: AccountSessionActivity, snapshot?: AccountConcurrencySnapshot) => void;
+  onAccountConcurrencyChanged?: (activity: AccountSessionActivity, snapshot?: AccountConcurrencySnapshot) => void | Promise<void>;
   now?: () => number;
 };
 
@@ -344,7 +348,8 @@ export class ManagerControlServer {
     }
 
     if (url.pathname === `${CONTROL_API_PREFIX}/status` && request.method === "GET") {
-      const [accounts, usageToday] = await Promise.all([this.readAccounts(), this.readUsageToday()]);
+      const usage = await this.options.usage.getSnapshots();
+      const [accounts, usageToday] = await Promise.all([this.readAccounts(usage), this.readUsageToday(usage)]);
       sendJson(response, 200, { generatedAt: Date.now(), accounts, usageToday });
       return;
     }
@@ -404,12 +409,7 @@ export class ManagerControlServer {
       }
       const result = accountConcurrencyTracker.record(activity);
       if (result.changed) {
-        this.options.onAccountConcurrencyChanged?.(
-          result.accountId && result.accountId !== activity.accountId
-            ? { ...activity, accountId: result.accountId }
-            : activity,
-          result.snapshot
-        );
+        await this.options.onAccountConcurrencyChanged?.(result.activity, result.snapshot);
       }
       sendJson(response, 200, { ok: true, ...(result.snapshot ? { snapshot: result.snapshot } : {}) });
       return;
@@ -566,8 +566,9 @@ export class ManagerControlServer {
     sendJson(response, 404, { error: "not found" });
   }
 
-  private async readAccounts(): Promise<ManagerControlAccountSummary> {
+  private async readAccounts(usage?: LocalUsageSnapshots): Promise<ManagerControlAccountSummary> {
     const accounts = await this.options.repo.listAccounts();
+    const scanned = (usage ?? await this.options.usage.getSnapshots()).accountTokenUsage.hourlyActivityByAccount;
     const deactivatedMailboxEmails = new Set(
       (this.options.getDeactivatedMailboxEmails?.() ?? [])
         .filter((email): email is string => typeof email === "string")
@@ -576,7 +577,7 @@ export class ManagerControlServer {
     );
     const mapped = await Promise.all(
       accounts.map(async (account) =>
-        mapAccount(account, await this.options.getAccountHealth?.(account), deactivatedMailboxEmails)
+        mapAccount(account, await this.options.getAccountHealth?.(account), deactivatedMailboxEmails, scanned?.[account.id])
       )
     );
     const counts = mapped.reduce<ManagerControlAccountSummary["counts"]>(
@@ -624,9 +625,8 @@ export class ManagerControlServer {
     return { generatedAt: Date.now(), counts, accounts: mapped };
   }
 
-  private async readUsageToday(): Promise<ManagerControlUsage> {
-    const snapshots = await this.options.usage.getSnapshots();
-    const localUsage = snapshots.localUsage;
+  private async readUsageToday(usage?: LocalUsageSnapshots): Promise<ManagerControlUsage> {
+    const localUsage = (usage ?? await this.options.usage.getSnapshots()).localUsage;
     const date = currentDateInTimeZone(localUsage.timeZone, this.options.now?.() ?? Date.now());
     const today = localUsage.byDay.find((row) => row.date === date);
     const byModel = localUsage.byDayAndModel.filter((row) => row.date === date).map((row) => ({ ...row }));
@@ -692,17 +692,14 @@ export class ManagerControlServer {
 function mapAccount(
   account: CodexAccountRecord,
   state?: AccountHealthInfo,
-  deactivatedMailboxEmails: ReadonlySet<string> = new Set()
+  deactivatedMailboxEmails: ReadonlySet<string> = new Set(),
+  scanned?: AccountActivityTurn[]
 ): ManagerControlAccount {
   const virtual = isSub2ApiAccount(account);
   const mailboxDeactivated =
     !virtual && deactivatedMailboxEmails.has(account.email.trim().toLowerCase());
   const capability = virtual ? "unknown" : getBalanceQuotaCapability(account);
-  const concurrency = virtual
-    ? undefined
-    : account.concurrencyWindows
-      ? getPersistedAccountConcurrencySnapshot(account)
-      : accountConcurrencyTracker.get(account.id);
+  const concurrency = virtual ? undefined : resolveAccountConcurrencySnapshot(account, scanned);
   const issueKind = virtual ? undefined : getQuotaIssueKind(account.quotaError);
   const temporaryRefreshFailure =
     !virtual &&
@@ -748,7 +745,9 @@ function mapAccount(
     registrationAt: virtual ? undefined : account.registrationAt,
     importedAt: virtual ? undefined : account.importedAt,
     maxConcurrency: concurrency?.max,
+    maxConcurrencySource: concurrency?.maxConcurrencySource,
     averageTokenRate: concurrency?.averageTokenRate,
+    averageTokenRateSource: concurrency?.averageTokenRateSource,
     windowTotalTokens: concurrency?.totalTokens,
     windowTotalDurationMs: concurrency?.totalDurationMs,
     lastQuotaAt: account.lastQuotaAt,

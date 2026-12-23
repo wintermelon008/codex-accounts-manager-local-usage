@@ -2975,6 +2975,7 @@ function runtimeStatus() {
   const gatewayRoute = gatewayAdapter?.route;
   return {
     runtimeProtocolVersion: RUNTIME_PROTOCOL_VERSION,
+    liveTokenProgress: true,
     availabilityRuntimeId,
     ready: childReady && !childExited,
     initializeResponseReceived,
@@ -3900,11 +3901,14 @@ function beginRuntimeTurnActivity(turnId, threadId) {
     return;
   }
   const excluded = isRuntimeThreadConcurrencyExcluded(threadId);
+  // Match the same turn during log recovery without persisting thread IDs.
+  const sampleId = createHash("sha256").update(JSON.stringify([threadId, turnId])).digest("hex").slice(0, 32);
   runtimeTurnActivities.set(turnId, {
     turnId,
     threadId,
     accountId: account.localAccountId,
-    startedAt: Date.now(),
+    sampleId,
+    startedAt: performance.now(),
     tokens: 0,
     reported: !excluded
   });
@@ -3912,6 +3916,7 @@ function beginRuntimeTurnActivity(turnId, threadId) {
     reportRuntimeAccountSessionActivity({
       sessionId: runtimeActivitySessionId(threadId),
       accountId: account.localAccountId,
+      sampleId,
       active: true
     });
   }
@@ -3933,9 +3938,10 @@ function finishRuntimeTurnActivity(turnId, threadId, params) {
     reportRuntimeAccountSessionActivity({
       sessionId: runtimeActivitySessionId(activity.threadId),
       accountId: activity.accountId,
+      sampleId: activity.sampleId,
       active: false,
       tokens,
-      durationMs: Math.max(0, Date.now() - activity.startedAt)
+      durationMs: performance.now() - activity.startedAt
     });
   }
 }
@@ -4011,6 +4017,18 @@ function recordRuntimeTurnTokenUsage(message) {
     const tracked = runtimeTurnActivities.get(activity.turnId);
     if (tracked) {
       tracked.tokens += delta;
+      // One cumulative sample per positive token event. The final report
+      // replaces the partial duration even when it adds no more tokens.
+      if (tracked.reported) {
+        reportRuntimeAccountSessionActivity({
+          sessionId: runtimeActivitySessionId(tracked.threadId),
+          accountId: tracked.accountId,
+          sampleId: tracked.sampleId,
+          active: true,
+          tokens: tracked.tokens,
+          durationMs: performance.now() - tracked.startedAt
+        });
+      }
     }
   }
   rememberRuntimeThreadTokenTotals(threadId);

@@ -386,6 +386,9 @@ describe("CodexHotSwitchBridge", () => {
     await messages.next((message) => message.method === "turn/started" && message.params?.threadId === "activity-thread");
     shim.stdin.write(`${JSON.stringify({ id: "activity-token-count", method: "test/tokenCount", params: { totalTokens: 150 } })}\n`);
     await messages.next((message) => message.id === "activity-token-count");
+    await waitFor(() => accountConcurrencyTracker.get("local-a")?.totalTokens === 150);
+    expect(accountConcurrencyTracker.get("local-a")).toMatchObject({ current: 1, max: 1, totalTokens: 150 });
+    expect(accountConcurrencyTracker.get("local-a")?.averageTokenRate).toBeGreaterThan(0);
     await new Promise((resolve) => setTimeout(resolve, 10));
     shim.stdin.write(`${JSON.stringify({ id: "activity-complete", method: "test/complete", params: {} })}\n`);
     await messages.next((message) => message.method === "turn/completed");

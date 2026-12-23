@@ -1,6 +1,7 @@
 import type { DashboardLanguage, DashboardLanguageOption } from "../../localization/languages";
 import type { WakeupSnapshot, WakeupTaskInput } from "../wakeup/types";
 import type {
+  AccountMetricSource,
   CodexAnnouncementState,
   CodexImportPreviewSummary,
   CodexImportResultSummary,
@@ -510,10 +511,13 @@ export interface DashboardAccountViewModel {
   /** Registration time when known; otherwise the first Manager import time. */
   accountTimeLabel: string;
   accountTimeSource: "registration" | "import";
-  /** Historical maximum number of concurrently running sessions in the current quota window. */
   maxConcurrency?: number;
-  /** Aggregate Token/s over completed sessions in the current quota window. */
+  maxConcurrencySource?: AccountMetricSource;
+  /** Includes measured progress through the latest token event. */
   averageTokenRate?: number;
+  averageTokenRateSource?: AccountMetricSource;
+  /** Next time the rolling activity window needs to be recomputed. */
+  activityRefreshAt?: number;
   /** Token usage accumulated across all Manager-observed quota windows. */
   lifetimeTokenUsage?: DashboardAccountLifetimeTokenUsageViewModel;
   statusColor?: string;
@@ -757,6 +761,7 @@ export interface DashboardSeamlessRuntimeViewModel {
   state: DashboardSeamlessRuntimeState;
   checkedAt: number;
   runtimeProtocolVersion?: number;
+  liveTokenProgress?: boolean;
   expectedRuntimeProtocolVersion?: number;
   runtimeOwner?: "owner" | "legacy";
   providerKind?: "chatgpt" | "gateway" | "default";

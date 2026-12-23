@@ -1,8 +1,9 @@
 import { followerHome, registerFollowerRouter, SHARED_HOME_MARKER } from "../src/codex/followerHome";
-import { mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveAccountConcurrencySnapshot } from "../src/application/accounts/accountConcurrency";
 import { deriveLocalUsageRange, estimateStandardApiCost } from "../webview-src/dashboard/localUsageInsights";
 import type { DashboardLocalUsageViewModel } from "../src/domain/dashboard/types";
 import {
@@ -14,6 +15,7 @@ import {
   findAccountTokenUsageWindow,
   isSnapshotFresh,
   readCachedAccountTokenUsage,
+  restoreHistoricalDays,
   scanLocalUsageAndAccountTokenUsage,
   scanLocalUsageSessions
 } from "../src/services/localUsageAnalytics";
@@ -61,6 +63,95 @@ describe("readCachedAccountTokenUsage", () => {
 });
 
 describe("scanLocalUsageSessions", () => {
+  it("refreshes measured progress when a profile without a live bridge appends its first token", async () => {
+    const root = await createTempDirectory();
+    const sessionsPath = path.join(root, "sessions");
+    const usageAttributionDirectory = path.join(root, "attribution");
+    const service = new LocalUsageAnalyticsService({
+      globalStoragePath: root, sessionsPath, usageAttributionDirectory, backgroundRefreshEnabled: false
+    });
+    const start = Date.now() - 10_000;
+    const at = (ms: number) => new Date(start + ms).toISOString();
+    await writeUsageAttribution(usageAttributionDirectory, [{ v: 1, t: start, th: "running", a: "owner" }]);
+    const file = await writeSession(sessionsPath, "running.jsonl", [
+      { type: "session_meta", payload: { id: "running" } },
+      { type: "event_msg", timestamp: at(0), payload: { type: "task_started", turn_id: "turn" } }
+    ]);
+    const changed = vi.fn();
+    const watcher = service.watchActivity(changed);
+    expect(watcher).toBeDefined();
+    const read = async () => resolveAccountConcurrencySnapshot(
+      {id: "owner", email: "a@example.com", isActive: true, createdAt: 1, updatedAt: 1},
+      (await service.getSnapshots()).accountTokenUsage.hourlyActivityByAccount?.["owner"]
+    );
+    try {
+      const totals = { inputTokens: 75, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 75 };
+      const usage = cumulativeTokenCountEvent(at(3000), totals, totals, {
+        primary: { resets_at: Math.floor(start / 1000) + 600, window_minutes: 10080 }
+      });
+      await appendFile(file, JSON.stringify(usage) + "\n");
+      await vi.waitFor(async () => {
+        expect(await read()).toMatchObject({ maxConcurrencySource: { period: "current", windowMinutes: 60 }, max: 1, totalTokens: 75, totalDurationMs: 3000 });
+      }, { timeout: 4000 });
+      await appendFile(file, JSON.stringify({
+        type: "event_msg", timestamp: at(5000), payload: { type: "task_complete", turn_id: "turn" }
+      }) + "\n");
+      await vi.waitFor(async () => {
+        expect(await read()).toMatchObject({ max: 1, totalTokens: 75, totalDurationMs: 5000 });
+      }, { timeout: 4000 });
+      expect(changed).toHaveBeenCalledTimes(2);
+    } finally {
+      watcher?.dispose();
+    }
+  }, 10_000);
+
+  it("includes open turns through the latest token update and skips ambiguous or duplicate turns", async () => {
+    const root = await createTempDirectory();
+    const sessionsPath = path.join(root, "sessions");
+    const usageAttributionDirectory = path.join(root, "attribution");
+    const start = NOW - 60_000;
+    const at = (s: number) => new Date(start + s * 1_000).toISOString();
+    const resetAt = Math.floor(NOW / 1_000) + 600;
+    const marker = (id: string, s: number, type: string) => ({
+      type: "event_msg", timestamp: at(s), payload: { type, turn_id: id }
+    });
+    const usage = (s: number, tokens: number) => {
+      const totals = { totalTokens: tokens, inputTokens: tokens, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0 };
+      return cumulativeTokenCountEvent(at(s), totals, totals, { primary: { resets_at: resetAt, window_minutes: 300 } });
+    };
+    const records = (id: string, from: number, to: number, tokens: number) => [
+      { type: "session_meta", payload: { id } },
+      marker(id, from, "task_started"),
+      usage(from + 1, tokens),
+      marker(id, to, "task_complete")
+    ];
+    await writeSession(sessionsPath, "a.jsonl", records("a", 0, 10, 100));
+    await writeSession(sessionsPath, "b.jsonl", records("b", 5, 15, 200));
+    await writeSession(sessionsPath, "c.jsonl", records("c", 10, 30, 50));
+    await writeSession(sessionsPath, "copy.jsonl", records("a", 0, 10, 100));
+    await writeSession(sessionsPath, "other.jsonl", records("other", 0, 30, 300));
+    await writeSession(sessionsPath, "partial.jsonl", records("partial", 0, 45, 600).slice(0, -1));
+    await writeSession(sessionsPath, "mixed.jsonl", [
+      ...records("mixed", 0, 30, 400).slice(0, -1), usage(20, 800), marker("mixed", 30, "task_complete")
+    ]);
+    await writeUsageAttribution(usageAttributionDirectory, [
+      ...["a", "b", "c", "mixed", "partial"].map((th) => ({ v: 1, t: start, th, a: "first" })),
+      { v: 1, t: start, th: "other", a: "second" },
+      { v: 1, t: start + 10_000, th: "mixed", a: "second" }
+    ]);
+    const result = await scanLocalUsageAndAccountTokenUsage({
+      sessionsPath, usageAttributionDirectory, periodDays: 1, timeZone: TIME_ZONE, now: NOW
+    });
+    const read = (id: string) => resolveAccountConcurrencySnapshot(
+      { id, email: "a@example.com", isActive: true, createdAt: 1, updatedAt: 1 },
+      result.accountTokenUsage.hourlyActivityByAccount?.[id], NOW
+    );
+    expect(read("first")).toMatchObject({
+      max: 2, totalTokens: 950, totalDurationMs: 41_000, averageTokenRateSource: { period: "current", windowMinutes: 60 }
+    });
+    expect(read("second")).toMatchObject({ max: 1, totalTokens: 300, totalDurationMs: 30_000 });
+  });
+
   it("attributes incremental token events to the most recent session model", async () => {
     const root = await createTempDirectory();
     const sessionsPath = path.join(root, "sessions");
@@ -2042,6 +2133,99 @@ it("sums retained IDE profiles without an account list and never follows a profi
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+it("backfills a warm pre-concurrency cache once without clearing the displayed usage", async () => {
+  const root = await createTempDirectory();
+  const original = new LocalUsageAnalyticsService({
+    globalStoragePath: root, timeZone: TIME_ZONE, now: () => NOW, scanner: async () => readySnapshot(4, NOW, 42)
+  });
+  await original.refreshNow();
+  const cachePath = path.join(root, ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME);
+  const old = JSON.parse(await readFile(cachePath, "utf8"));
+  delete old.snapshot.hourlyActivityByAccount;
+  old.snapshot.includesTurnProgress = true;
+  old.snapshot.concurrencyByAccount = {};
+  await writeFile(cachePath, JSON.stringify(old));
+  const scanner = vi.fn(async () => readySnapshot(4, NOW + 100, 42));
+  const options = {
+    globalStoragePath: root, timeZone: TIME_ZONE, now: () => NOW + 100, scanner,
+    backgroundRefreshEnabled: false, rebuildLegacyCache: true
+  };
+  const updated = waitForRefresh();
+  const dashboard = new LocalUsageAnalyticsService(options);
+  expect((await dashboard.getSnapshot(updated.resolve)).status).toBe("ready");
+  await updated.promise;
+  const refreshed = await new LocalUsageAnalyticsService(options).getSnapshots();
+  expect(refreshed.accountTokenUsage.hourlyActivityByAccount).toEqual({});
+  expect(scanner).toHaveBeenCalledOnce();
+});
+
+describe("local usage history recovery", () => {
+  const past = (days: number) => new Date(NOW - days * 86_400_000).toISOString().slice(0, 10);
+  const model = "gpt-5.6-sol";
+
+  function day(snapshot: DashboardLocalUsageViewModel, age: number, count: number, name = model) {
+    const date = past(age);
+    Object.assign(snapshot.byDay.find((row) => row.date === date)!, testTotals(count), { eventCount: 1 });
+    snapshot.byDayAndModel.push({ date, model: name, ...testTotals(count) });
+  }
+
+  it.each([false, true])("restores absent and partial dates once across repeated scans (warm v10: %s)", async (warm) => {
+    const root = await createTempDirectory();
+    const previous = readySnapshotWithDailyCoverage(100, NOW);
+    day(previous, 70, 100);
+    day(previous, 12, 40);
+    day(previous, 10, 5);
+    const current = readySnapshotWithDailyCoverage(100, NOW);
+    day(current, 12, 20);
+    day(current, 10, 30);
+    const coverage = { dailyStartDate: past(99), dailyEndDate: past(0) };
+    const legacy = JSON.stringify({ schemaVersion: 9, snapshot: previous, coverage });
+    await writeFile(path.join(root, "local-usage-analytics-v9.json"), legacy);
+    if (warm) {
+      await writeFile(path.join(root, LOCAL_USAGE_CACHE_FILE_NAME), JSON.stringify({ schemaVersion: 10, snapshot: current, coverage }));
+    }
+    const options = {
+      globalStoragePath: root,
+      timeZone: TIME_ZONE,
+      now: () => NOW,
+      backgroundRefreshEnabled: false,
+      scanner: vi.fn(async () => structuredClone(current))
+    };
+    const service = new LocalUsageAnalyticsService(options);
+    if (warm) {
+      expect((await service.getSnapshot()).total.totalTokens).toBe(171);
+      expect(options.scanner).not.toHaveBeenCalled();
+    }
+    await service.refresh();
+    await service.refresh();
+    const restored = await new LocalUsageAnalyticsService(options).getSnapshot();
+    expect(deriveLocalUsageRange(restored, "7m").total.totalTokens).toBe(171);
+    expect(deriveLocalUsageRange(restored, "7w").total.totalTokens).toBe(71);
+    expect(deriveLocalUsageRange(restored, "14d").total.totalTokens).toBe(71);
+    expect(restored.byModel).toEqual([{ model, ...testTotals(171) }]);
+    expect(restored.eventCount).toBe(4);
+    expect(await readFile(path.join(root, "local-usage-analytics-v9.json"), "utf8")).toBe(legacy);
+  });
+
+  it("keeps recent, conflicting and unverifiable rows out of the backfill", () => {
+    const previous = readySnapshotWithDailyCoverage(100, NOW);
+    const current = readySnapshotWithDailyCoverage(100, NOW);
+    day(previous, 1, 100);
+    day(previous, 10, 200);
+    day(current, 10, 80, "new-model");
+    day(previous, 20, 300);
+    previous.byDayAndModel.at(-1)!.totalTokens = 10;
+    expect(restoreHistoricalDays(current, previous, NOW)).toBe(current);
+    day(previous, 50, 400);
+    expect(restoreHistoricalDays(current, { ...previous, timeZone: "UTC" }, NOW)).toBe(current);
+    const result = restoreHistoricalDays(current, previous, NOW);
+    expect(result.total.totalTokens).toBe(481);
+    expect(result.by3Hour).toBe(current.by3Hour);
+    expect(result.by3HourAndModel).toBe(current.by3HourAndModel);
+    expect(restoreHistoricalDays(result, previous, NOW)).toBe(result);
+  });
 });
 
 it("replaces a fresh single-profile cache once and rebuilds its longer history from all profiles", async () => {

@@ -42,6 +42,7 @@ import { AccountsRepository } from "../src/storage";
 import { mirrorAideckCodexAccount } from "../src/storage/aideckCodexStorage";
 import { buildAccountStorageId } from "../src/utils/accountIdentity";
 import * as accountState from "../src/application/accounts/accountState";
+import { resolveAccountConcurrencySnapshot } from "../src/application/accounts/accountConcurrency";
 
 function createJwt(payload: Record<string, unknown>): string {
   const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -1743,6 +1744,46 @@ describe("AccountsRepository token persistence", () => {
     releaseProfileFetch?.();
     await expect(importing).resolves.toMatchObject([{ id: original.id, balancePoolEnabled: false }]);
     repo.dispose();
+  });
+
+  it("retains measurements across two writers, a quota rollover and a restart", async () => {
+    const context = {
+      globalStorageUri: { fsPath: tempDir },
+      secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() }
+    } as unknown as vscode.ExtensionContext;
+    const quota = {
+      hourlyWindowPresent: true, hourlyWindowMinutes: 300, hourlyResetTime: Math.floor(Date.now() / 1000) + 900,
+      hourlyPercentage: 90, weeklyPercentage: 100, codeReviewPercentage: 100
+    };
+    await fs.writeFile(path.join(tempDir, "accounts-index.json"), JSON.stringify({
+      accounts: [{ id: "test", email: "test@example.com", createdAt: 1, updatedAt: 1, isActive: false, quotaSummary: quota }]
+    }));
+    const first = new AccountsRepository(context);
+    const second = new AccountsRepository(context);
+    const snapshot = { current: 0, max: 7, totalTokens: 500, totalDurationMs: 5000 };
+    const activity = { accountId: "test", active: false, durationMs: 5000 };
+    try {
+      await Promise.all([first.listAccounts(), second.listAccounts()]);
+      await Promise.all([
+        first.recordAccountActivity({ ...activity, sessionId: "s1", tokens: 500 }, snapshot),
+        second.recordAccountActivity({ ...activity, sessionId: "s2", tokens: 300 }, snapshot)
+      ]);
+      await first.updateQuota("test", { ...quota, hourlyResetTime: quota.hourlyResetTime + 18_000 });
+      await first.recordAccountActivity({ ...activity, sessionId: "s3", active: true }, { ...snapshot, current: 1 });
+    } finally {
+      first.dispose();
+      second.dispose();
+    }
+    const reopened = new AccountsRepository(context);
+    try {
+      const account = await reopened.getAccount("test");
+      expect(resolveAccountConcurrencySnapshot(account!)).toMatchObject({
+        max: 2, totalTokens: 800, totalDurationMs: 10_000, averageTokenRate: 80,
+        maxConcurrencySource: { period: "current", windowMinutes: 60 }
+      });
+    } finally {
+      reopened.dispose();
+    }
   });
 
   it("merges concurrent writes from two extension hosts instead of overwriting unrelated fields", async () => {

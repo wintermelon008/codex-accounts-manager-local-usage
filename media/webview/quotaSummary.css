@@ -2435,6 +2435,18 @@ html[data-theme="auto"] body.vscode-light .tag-pill.muted {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.saved-detail-stat {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.saved-detail-stat .saved-detail-value {
+  flex: 1 0 auto;
+}
+.saved-stat-source {
+  margin-inline-start: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
 .saved-detail-value-wrap {
   position: relative;
   display: inline-flex;

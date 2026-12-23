@@ -164,6 +164,7 @@ export class ManagerDaemon {
     this.managerControlServer = new ManagerControlServer({
       repo: this.repo,
       usage: this.usage,
+      onAccountConcurrencyChanged: (activity, snapshot) => this.repo.recordAccountActivity(activity, snapshot),
       daemonStatus: () => ({
         build: config.build,
         ready: this.ready,

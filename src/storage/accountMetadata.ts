@@ -203,7 +203,7 @@ export function buildAccountRecordDraft(params: {
     dismissedHealthIssueKey: params.existing?.dismissedHealthIssueKey,
     lastQuotaAt: params.existing?.lastQuotaAt,
     quotaSummary: params.existing?.quotaSummary,
-    concurrencyWindows: params.existing?.concurrencyWindows,
+    hourlyActivity: params.existing?.hourlyActivity,
     quotaError: params.existing?.quotaError,
     tokenRefreshLastAttemptAt: params.existing?.tokenRefreshLastAttemptAt,
     tokenRefreshLastSuccessAt: params.existing?.tokenRefreshLastSuccessAt,
