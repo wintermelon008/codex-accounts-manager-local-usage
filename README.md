@@ -6,7 +6,7 @@
 
 面向 VS Code 的多 Codex 账号管理扩展：导入或 OAuth 添加账号、查看配额、切换当前 `auth.json`，并提供本机用量、实验性无感切号和可选的本地集成。
 
-> 这是本仓库的独立本地版本。本文说明的是 `0.1.22-l2` 本地稳定版。
+> 这是本仓库的独立本地版本。本文说明的是 `0.1.22-l3` 本地稳定版。
 
 ### 账号级环境隔离与单条对话分享
 
@@ -38,9 +38,11 @@
 - 仅处理本地 `state_5.sqlite` 中明确标记为 VS Code 的记录及其子任务。需要 VS Code 内置 Node 支持 `node:sqlite`。移出前的数据库快照和相关文件保存在 Manager 私有目录的 `history-backups` 下。备份可能含其他本机会话，请妥善保管。恢复前关闭两端、另存现状，再按原目录结构还原快照，避免混用旧 WAL 文件。
 - Windows 原生 x64 直接使用包内程序。Skills 使用目录联接，指令文件优先使用符号链接，权限不足时回退到同卷硬链接。跨卷或编辑器替换文件导致冲突时保留现有文件并提示。该功能不覆盖 WSL、远程宿主、云端记录或同一系统用户主动读取其他目录。切换目录后需重载窗口。
 
+在 Linux Remote-SSH 窗口中，首次使用时请在远端 Manager 手动选择从账号，再重载连接该主机的 VS Code 窗口。后续重连会恢复已选账号。
+
 ## 三分钟开始
 
-1. 安装适用于当前平台的 `0.1.22-l2` 本地 VSIX。
+1. 安装适用于当前平台的 `0.1.22-l3` 本地 VSIX。
 2. 从命令面板运行 `Codex Accounts: Add Account via OAuth`，或 `Codex Accounts: Import Current auth.json`。
 3. 运行 `Codex Accounts: Show Quota Summary`，在 Dashboard 中刷新配额、切换账号和管理备份。
 
@@ -102,9 +104,9 @@
 
 ### 使用本地版本
 
-Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.22-l2-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
+Linux 主机使用带架构后缀的 VSIX，例如 `codex-account-manager-0.1.22-l3-linux-x64.vsix`。新版激活后会安装或升级当前用户的后台服务。使用 Remote-SSH 时，在运行 Codex 和保存账号的远端安装。具体见 [后台服务](docs/MANAGER_DAEMON.md#随-linux-manager-安装)。
 
-从本仓库获得 `codex-account-manager-<version>.vsix`（本地稳定版使用 `0.1.22-l2`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
+从本仓库获得 `codex-account-manager-<version>.vsix`（本地稳定版使用 `0.1.22-l3`），然后在目标 VS Code 窗口执行 **Extensions: Install from VSIX…**，或运行：
 
 ```bash
 code --install-extension codex-account-manager-<version>.vsix --force

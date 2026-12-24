@@ -26,7 +26,7 @@ let workbench: AccountsWorkbench | undefined;
 export async function activate(context: vscode.ExtensionContext): Promise<CodexAccountsIntegrationApi> {
   await migrateLegacyGlobalStorage(context);
   const privateRoot = getPrivateStatePaths(context).root;
-  if (!vscode.env.remoteName) {
+  if (!vscode.env.remoteName || (vscode.env.remoteName === "ssh-remote" && process.platform === "linux")) {
     installFollowerRouter(context, privateRoot);
     // VS Code waits for eager activation before onStartupFinished (Codex).
     // Do not wait for account discovery or network activity to install the CLI.

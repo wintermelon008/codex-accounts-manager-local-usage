@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-23-codex-accounts-0-1-22-l2-activity",
+      "id": "ann-2026-12-24-codex-accounts-0-1-22-l3-remote-ssh",
       "type": "fix",
       "priority": 700,
-      "releaseVersion": "0.1.22-l2",
-      "title": "Live account activity",
-      "summary": "Max concurrency and average token rate cover the last 60 minutes.",
-      "content": "The account card records concurrency when a session starts and updates the rate with the first token count. Each metric shows its source and retains the last valid reading when the last hour has no data.",
+      "releaseVersion": "0.1.22-l3",
+      "title": "Remote-SSH follower login",
+      "summary": "Linux Remote-SSH windows now restore the selected follower login.",
+      "content": "Select the follower in the remote Manager and reload the window. The background service renews only the selected login.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": false,
       "pinned": true,
-      "createdAt": "2026-12-23T00:00:00Z",
+      "createdAt": "2026-12-24T00:00:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "账号实时并发与速率",
-          "summary": "最大并发与平均速率按最近 60 分钟滚动统计。",
-          "content": "会话启动时记录并发，首次收到有效 Token 计数时即显示平均速率。两项指标分别标明来源，最近 60 分钟缺少记录时保留上次有效的一小时统计值。"
+          "title": "Remote-SSH 从账号登录",
+          "summary": "Linux 远程窗口现在可以恢复已选的从账号登录。",
+          "content": "首次使用时，在远端账号管理器中选择从账号并重载窗口。后台服务只更新当前选中的登录。"
         }
       }
     }

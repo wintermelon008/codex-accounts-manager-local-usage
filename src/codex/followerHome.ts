@@ -18,6 +18,7 @@ export type FollowerRouter = {
   personal?: string;
   current: () => string | undefined;
   select: (home?: string, tokens?: CodexTokens) => Promise<void>;
+  revoke?: (home: string) => Promise<void>;
   refresh?: (home: string, tokens: CodexTokens) => Promise<void>;
 };
 let router: FollowerRouter | undefined;
@@ -62,6 +63,12 @@ export async function persistFollowerAuth(home: string, tokens: CodexTokens, sel
       throw error;
     }
   }
+}
+
+export async function revokeFollowerHome(home: string): Promise<void> {
+  if (activeFollowerHome() !== home) return;
+  if (router?.revoke) await router.revoke(home);
+  else await selectFollowerHome();
 }
 
 export async function selectFollowerHome(home?: string): Promise<void> {

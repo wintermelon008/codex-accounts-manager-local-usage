@@ -16,7 +16,8 @@ import { installIdeCli, isFollowerDirectory, selectedIdeHome } from "./ideCli";
 import { resolveOpenAiCodexCliPath } from "./hotSwitchRuntime";
 
 export function installFollowerRouter(context: vscode.ExtensionContext, root: string): void {
-  if (vscode.env.remoteName) return;
+  const ssh = vscode.env.remoteName === "ssh-remote" && process.platform === "linux";
+  if (vscode.env.remoteName && !ssh) return;
   const personal = path.join(root, "ide-home");
   const config = (): vscode.WorkspaceConfiguration => vscode.workspace.getConfiguration("chatgpt");
   const configured = (): string => config().get<string>("cliExecutable")?.trim() ?? "";
@@ -42,13 +43,15 @@ export function installFollowerRouter(context: vscode.ExtensionContext, root: st
   }
 
   function current(): string | undefined {
-    const home = legacyHome(configured()) ?? selectedIdeHome(root);
+    const home = (ssh ? undefined : legacyHome(configured())) ?? selectedIdeHome(root);
     return home && home !== personal ? home : undefined;
   }
 
   async function select(home?: string, tokens?: CodexTokens, refreshOnly = false): Promise<void> {
-    if (vscode.env.remoteName || config().get<boolean>("runCodexInWindowsSubsystemForLinux")) {
-      throw new Error("从端隔离需要本地 VS Code 窗口，暂不支持远程或 WSL 运行环境。");
+    // Leave existing SSH installations alone until the first explicit follower switch.
+    if (ssh && !home && !selectedIdeHome(root)) return;
+    if (!ssh && config().get<boolean>("runCodexInWindowsSubsystemForLinux")) {
+      throw new Error("从端隔离暂不支持 WSL 运行环境。");
     }
     await fs.mkdir(root, { recursive: true, mode: 0o700 });
     const release = await lock(path.join(root, "ide-cli"), {
@@ -73,7 +76,7 @@ export function installFollowerRouter(context: vscode.ExtensionContext, root: st
     const previousHome = activeIdeHome();
     const old = configured();
     const global = config().inspect?.<string>("cliExecutable")?.globalValue;
-    if (old && (!legacyHome(old) || (global && global !== old))) {
+    if (old && (ssh || !legacyHome(old) || (global && global !== old))) {
       throw new Error("请先清除自定义 chatgpt.cliExecutable，避免覆盖现有配置。");
     }
     if (home && !isFollowerDirectory(root, home)) throw new Error("无效的插件会话目录");
@@ -144,7 +147,10 @@ export function installFollowerRouter(context: vscode.ExtensionContext, root: st
         if (choice === action) void vscode.commands.executeCommand("workbench.action.reloadWindow");
       });
   }
-  registerFollowerRouter({ personal, current, select, refresh: (home, tokens) => select(home, tokens, true) });
+  registerFollowerRouter({
+    get personal() { return ssh && !selectedIdeHome(root) ? undefined : personal; },
+    current, select, refresh: (home, tokens) => select(home, tokens, true)
+  });
 }
 
 async function readOptional(file: string): Promise<string | undefined> {

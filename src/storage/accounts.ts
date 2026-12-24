@@ -1,4 +1,4 @@
-import { activeIdeHome, activeFollowerHome, followerHome, isFollower, selectFollowerHome, persistFollowerAuth } from "../codex/followerHome";
+import { activeIdeHome, activeFollowerHome, followerHome, isFollower, selectFollowerHome, revokeFollowerHome, persistFollowerAuth } from "../codex/followerHome";
 /**
  * 账号存储仓库
  *
@@ -1504,7 +1504,7 @@ export class AccountsRepository {
           const home = followerHome(this.privateStatePaths.root, accountId);
           // Only the legacy, access-only login may need cleanup outside the profile.
           if (!activeFollowerHome()) await this.clearAuthFileIf((auth) => matchesFollowerAuth(auth, account));
-          if (activeFollowerHome() === home) await selectFollowerHome();
+          await revokeFollowerHome(home);
           await fs.rm(path.join(home, "auth.json"), { force: true });
           await this.removeStoredAccount(index, accountId);
           await this.flushPendingSave({ throwOnError: true });

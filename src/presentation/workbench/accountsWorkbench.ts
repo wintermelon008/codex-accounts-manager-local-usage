@@ -387,6 +387,21 @@ export class AccountsWorkbench {
     await measureStep("repo.init", async () => {
       await this.repo.init();
     });
+    if (vscode.env.remoteName === "ssh-remote" && activeFollowerHome()) {
+      // Restore only a previously selected login. Never infer consent from a pairing.
+      try {
+        const home = activeFollowerHome();
+        const accounts = await this.repo.listAccounts();
+        const selected = accounts.find(item => isFollower(item) &&
+          followerHome(this.privateStatePaths.root, item.id) === home);
+        if (home && activeFollowerHome() === home) {
+          if (selected) await this.repo.switchAccount(selected.id);
+          else if (accounts.length) await selectFollowerHome();
+        }
+      } catch (error) {
+        void vscode.window.showWarningMessage("远程从账号登录未恢复，请在账号管理器中重新选择。" + getErrorMessage(error));
+      }
+    }
     if (!vscode.env.remoteName) {
       const accounts = await this.repo.listAccounts();
       const desktop = join(homedir(), ".codex");

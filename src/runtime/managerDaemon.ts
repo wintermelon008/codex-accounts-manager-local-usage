@@ -1,3 +1,4 @@
+import { observeIdeLogin } from "./daemonFollower";
 import * as path from "node:path";
 import { AccountsRepository } from "../storage";
 import { getErrorMessage } from "../core/errors";
@@ -430,6 +431,7 @@ export async function main(): Promise<void> {
   const privateRoot = resolvePrivateRoot(process.env, process.cwd());
   await loadManagerControlEnvironment({ privateRoot });
   const config = resolveManagerDaemonConfig();
+  observeIdeLogin(config.privateRoot);
   const daemon = new ManagerDaemon(config);
   let stopping = false;
   const stop = (): void => {

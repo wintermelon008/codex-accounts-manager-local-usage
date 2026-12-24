@@ -404,3 +404,37 @@ it.skipIf(process.platform === "win32")(
     expect(await fs.readFile(path.join(common, "auth.json"), "utf8")).toBe("personal");
   }
 );
+
+it.skipIf(process.platform === "win32")("restores an SSH follower and renews only the selected login", async () => {
+  const env = vscode.env as { remoteName?: string };
+  const before = env.remoteName;
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    const { observeIdeLogin } = await import("../src/runtime/daemonFollower");
+    const { revokeFollowerHome } = await import("../src/codex/followerHome");
+    const desktop = getAuthJsonPath();
+    Object.defineProperty(process, "platform", { value: "linux" });
+    env.remoteName = "ssh-remote";
+    const { root, context, cli, update } = await localFixture();
+    const profile = followerHome(root, "ssh");
+    const tokens = { idToken: "a.e30.b", accessToken: "first", refreshToken: "hidden" };
+    installFollowerRouter(context, root);
+    await selectFollowerHome();
+    expect(getAuthJsonPath()).toBe(desktop);
+    await persistFollowerAuth(profile, tokens, true);
+    installFollowerRouter(context, root);
+    await selectFollowerHome(activeFollowerHome());
+    expect(execFileSync(cli).toString()).toBe(path.join(root, "ide-home"));
+    expect(update).not.toHaveBeenCalled();
+    observeIdeLogin(root);
+    await persistFollowerAuth(profile, { ...tokens, accessToken: "second" }, false);
+    await persistFollowerAuth(followerHome(root, "other"), tokens, false);
+    const auth = getAuthJsonPath();
+    expect(JSON.parse(await fs.readFile(auth, "utf8")).tokens).toMatchObject({ access_token: "second", refresh_token: "" });
+    await revokeFollowerHome(profile);
+    await expect(fs.stat(auth)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    env.remoteName = before;
+  }
+});
