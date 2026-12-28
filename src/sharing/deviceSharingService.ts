@@ -206,9 +206,14 @@ export class DeviceSharingService implements vscode.Disposable {
       throw new Error("请先在对方设备上复制直连邀请");
     }
     const direct = await this.requireDirect();
-    const state = await direct.join(value, (id) => this.legacy.getTrustedPeers().find((peer) => peer.userId === id));
-    void this.pollDirect();
-    return state;
+    try {
+      return await direct.join(value, (id) => this.legacy.getTrustedPeers().find((peer) => peer.userId === id));
+    } finally {
+      // A delivered invitation can outlive a lost exchange response. Keep the
+      // newly persisted pending contact participating in reconciliation even
+      // when the initial action reports a network error.
+      void this.pollDirect();
+    }
   }
 
   async acceptRequest(requestId: string, accepted: boolean): Promise<void> {

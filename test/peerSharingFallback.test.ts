@@ -73,6 +73,28 @@ it("reaches a private primary peer while a Manager HTTP proxy is configured", as
   expect(host.peer.contacts).toEqual([expect.objectContaining({ state: "pending" })]);
 });
 
+it("keeps an outgoing contact when the invitation response is lost after delivery", async () => {
+  const { host, guest, backup, invitation } = await makePair();
+  const send = network.fetchWithTimeout;
+  let dropResponse = true;
+  vi.spyOn(network, "fetchWithTimeout").mockImplementation(async (url, ...args) => {
+    const response = await send(url, ...args);
+    if (dropResponse && String(url) === backup + exchangePath) {
+      dropResponse = false;
+      throw new NetworkError("response lost after delivery");
+    }
+    return response;
+  });
+
+  await expect(guest.peer.join(invitation)).rejects.toThrow("response lost after delivery");
+  expect(host.peer.contacts).toEqual([expect.objectContaining({ state: "pending" })]);
+  expect(guest.peer.contacts).toEqual([expect.objectContaining({ state: "pending" })]);
+
+  await host.peer.respond(guest.profile.userId, true);
+  await guest.peer.poll(host.profile.userId);
+  expect(guest.peer.contacts).toEqual([expect.objectContaining({ state: "trusted" })]);
+});
+
 it("reuses an in-flight operation across routes and returns to the primary after recovery", async () => {
   const { host, guest, backup, invitation } = await makePair();
   const send = network.fetchWithTimeout;

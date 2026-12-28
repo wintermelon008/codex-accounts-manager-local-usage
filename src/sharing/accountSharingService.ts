@@ -783,15 +783,39 @@ export class AccountSharingService implements vscode.Disposable {
     if (!request) {
       throw new Error("共享请求不存在或已处理");
     }
-    await this.request(`/v1/sharing/requests/${encodeURIComponent(requestId)}/${accepted ? "accept" : "reject"}`, {
-      method: "POST"
-    });
+    try {
+      await this.request(`/v1/sharing/requests/${encodeURIComponent(requestId)}/${accepted ? "accept" : "reject"}`, {
+        method: "POST"
+      });
+    } catch (error) {
+      // The Relay may have committed the state change before the response was
+      // lost. Reconcile through the retryable read path before exposing the
+      // action as failed; never replay the acceptance POST itself.
+      if (await this.reconcileRequestAfterUncertainWrite(request, accepted)) {
+        return;
+      }
+      throw error;
+    }
     this.state!.pendingRequests = this.state!.pendingRequests.filter((candidate) => candidate.id !== requestId);
     if (accepted && request.fromProfile) {
       this.upsertTrustedPeer(request.fromProfile);
     }
     await this.persistState();
     this.onChanged();
+  }
+
+  private async reconcileRequestAfterUncertainWrite(request: SharingRequest, accepted: boolean): Promise<boolean> {
+    try {
+      await this.pollRequests();
+    } catch {
+      return false;
+    }
+    if (accepted) {
+      return this.state!.peers.some(
+        (peer) => peer.userId === request.fromUserId && peer.relationship === "trusted"
+      );
+    }
+    return !this.state!.pendingRequests.some((candidate) => candidate.id === request.id);
   }
 
   async resetIdentity(confirmed = false): Promise<void> {
@@ -2645,10 +2669,16 @@ export class AccountSharingService implements vscode.Disposable {
       const peerUserId = request.fromUserId === this.getProfile().userId ? request.toUserId : request.fromUserId;
       if (request.state === "accepted") {
         if (this.state!.peers.some((peer) => peer.userId === peerUserId && peer.relationship === "trusted")) {
+          const hadPendingRequest = this.state!.pendingRequests.some((candidate) => candidate.id === request.id);
+          this.state!.pendingRequests = this.state!.pendingRequests.filter((candidate) => candidate.id !== request.id);
+          changed ||= hadPendingRequest;
           continue;
         }
         const profile = await this.lookupUser(peerUserId).catch(() => undefined);
         if (profile) {
+          const hadPendingRequest = this.state!.pendingRequests.some((candidate) => candidate.id === request.id);
+          this.state!.pendingRequests = this.state!.pendingRequests.filter((candidate) => candidate.id !== request.id);
+          changed ||= hadPendingRequest;
           const previous = this.state!.peers.find((peer) => peer.userId === peerUserId);
           this.upsertTrustedPeer(profile);
           if (
@@ -2662,8 +2692,10 @@ export class AccountSharingService implements vscode.Disposable {
         }
       } else if (request.state === "rejected" || request.state === "revoked") {
         const hadPeer = this.state!.peers.some((peer) => peer.userId === peerUserId);
+        const hadPendingRequest = this.state!.pendingRequests.some((candidate) => candidate.id === request.id);
         this.state!.peers = this.state!.peers.filter((peer) => peer.userId !== peerUserId);
-        changed ||= hadPeer;
+        this.state!.pendingRequests = this.state!.pendingRequests.filter((candidate) => candidate.id !== request.id);
+        changed ||= hadPeer || hadPendingRequest;
       }
     }
     if (changed) {

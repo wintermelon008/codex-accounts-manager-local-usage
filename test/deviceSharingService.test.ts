@@ -254,6 +254,46 @@ it("reports a legacy Relay failure separately from a working direct link", async
   }
 });
 
+it("reconciles a Relay acceptance whose response is lost after the server applies it", async () => {
+  const relay = await openRelay();
+  const options = { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken };
+  const [sender, receiver] = await Promise.all([createDevice(options), createDevice(options)]);
+  try {
+    await Promise.all([sender.service.poll(), receiver.service.poll()]);
+    await sender.service.addPeerById(receiver.id);
+    await receiver.service.poll();
+    const request = receiver.service.getDashboardView().pendingRequests[0];
+    expect(request).toBeDefined();
+
+    const send = network.fetchWithTimeout;
+    let dropResponse = true;
+    vi.spyOn(network, "fetchWithTimeout").mockImplementation(async (url, ...args) => {
+      const response = await send(url, ...args);
+      if (dropResponse && String(url).includes(`/v1/sharing/requests/${request!.id}/accept`)) {
+        dropResponse = false;
+        throw new NetworkError("accept response lost after delivery");
+      }
+      return response;
+    });
+
+    await receiver.service.acceptRequest(request!.id, true);
+    expect(receiver.service.getDashboardView().peers).toContainEqual(expect.objectContaining({
+      userId: sender.id,
+      relationship: "trusted"
+    }));
+    expect(receiver.service.getDashboardView().pendingRequests).toEqual([]);
+
+    await sender.service.poll();
+    expect(sender.service.getDashboardView().peers).toContainEqual(expect.objectContaining({
+      userId: receiver.id,
+      relationship: "trusted"
+    }));
+  } finally {
+    vi.restoreAllMocks();
+    await new Promise<void>((resolve) => relay.server.close(() => resolve()));
+  }
+});
+
 it("keeps the last real exchange time and state file when the listening peer polls an empty inbox", async () => {
   let now = Date.now();
   const [host, guest] = await Promise.all([createDevice({ now: () => now }), createDevice()]);

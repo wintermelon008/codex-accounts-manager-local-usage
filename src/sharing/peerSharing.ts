@@ -165,6 +165,7 @@ export class PeerSharing {
         throw new Error("该好友已通过本机建立直连");
       }
     }
+    const previous = prior ? { ...prior } : undefined;
     const contact: PeerContact = {
       profile: invite.profile,
       url: invite.url,
@@ -172,8 +173,25 @@ export class PeerSharing {
       note: prior?.note,
       state: prior?.state === "trusted" ? "trusted" : "pending"
     };
-    const reply = await this.exchange(contact, { readQueues: true });
+    // Persist the outgoing contact before the first exchange. The peer may
+    // create its pending request and accept it locally while this response is
+    // still in flight. If the response is lost, the next polling cycle then
+    // has the address and invitation needed to reconcile the relationship.
+    this.book.contacts = this.book.contacts.filter((item) => item.profile.userId !== contact.profile.userId).concat(contact);
+    await this.save();
+    this.onChanged();
+
+    let reply: Reply;
+    try {
+      reply = await this.exchange(contact, { readQueues: true });
+    } catch (error) {
+      if (isDefinitivePeerJoinFailure(error)) {
+        await this.restoreContactAfterFailedJoin(contact.profile.userId, previous);
+      }
+      throw error;
+    }
     if (reply.state === "removed") {
+      await this.restoreContactAfterFailedJoin(contact.profile.userId, previous);
       throw new Error("好友已拒绝直连");
     }
     await this.saveJoinedContact(contact, reply);
@@ -251,6 +269,15 @@ export class PeerSharing {
   private async saveJoinedContact(contact: PeerContact, reply: Reply): Promise<void> {
     this.book.contacts = this.book.contacts.filter((item) => item.profile.userId !== contact.profile.userId).concat(contact);
     await this.applyReply(contact, reply);
+    await this.save();
+    this.onChanged();
+  }
+
+  private async restoreContactAfterFailedJoin(peerId: string, previous?: PeerContact): Promise<void> {
+    this.book.contacts = this.book.contacts.filter((item) => item.profile.userId !== peerId);
+    if (previous && previous.state !== "removed") {
+      this.book.contacts.push(previous);
+    }
     await this.save();
     this.onChanged();
   }
@@ -415,7 +442,10 @@ export class PeerSharing {
     }
     if (!response.ok) {
       const error = await response.json().catch(() => undefined) as { error?: string } | undefined;
-      throw new Error(error?.error ?? `直连请求失败（HTTP ${response.status}）`);
+      throw Object.assign(
+        new Error(error?.error ?? `直连请求失败（HTTP ${response.status}）`),
+        { statusCode: response.status }
+      );
     }
     const reply = decryptSharingPayload(
       await response.json() as SharingEnvelope, this.keys(), profile.userId, contact.profile
@@ -599,6 +629,11 @@ export class PeerSharing {
     this.pendingWrite = operation;
     return operation;
   }
+}
+
+function isDefinitivePeerJoinFailure(error: unknown): boolean {
+  const statusCode = (error as { statusCode?: unknown })?.statusCode;
+  return typeof statusCode === "number" && statusCode >= 400 && statusCode < 500;
 }
 
 export function defaultPeerListenUrl(): string | undefined {
