@@ -19,6 +19,7 @@ import * as peerSharing from "../src/sharing/peerSharing";
 import type { SharingServiceOptions } from "../src/sharing/accountSharingService";
 import { ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME, type AccountTokenUsageSnapshot } from "../src/services/localUsageAnalytics";
 import * as network from "../src/utils/network";
+import * as quota from "../src/services/quota";
 import { createGatewayServer, listen } from "../integrations/manager-gateway/src/server.mjs";
 import { createSharingRelay } from "../integrations/manager-gateway/src/sharing-relay.mjs";
 
@@ -75,6 +76,7 @@ async function createDevice(options: SharingServiceOptions = {}, scanSessions = 
   } as unknown as vscode.ExtensionContext;
   const repo = new AccountsRepository(context);
   await repo.init();
+  vi.spyOn(repo, "refreshSharedAccountQuota").mockImplementation(async (id) => repo.getAccount(id));
   let usage: AccountTokenUsageSnapshot = { status: "ready", isRefreshing: false, windowsByAccount: {}, calculatedAt: Date.now() };
   const service = new DeviceSharingService(context, repo, vi.fn(), {
     ...options,
@@ -324,6 +326,7 @@ it("refreshes direct usage from a second window while the first window owns the 
 
   const secondRepo = new AccountsRepository(primary.context);
   await secondRepo.init();
+  vi.spyOn(secondRepo, "refreshSharedAccountQuota").mockImplementation(async (id) => secondRepo.getAccount(id));
   const secondWindow = new DeviceSharingService(primary.context, secondRepo, vi.fn());
   devices.push({ service: secondWindow, repo: secondRepo });
   await secondWindow.initialize();
@@ -678,6 +681,79 @@ it("tries the opposite device as listener when the offered direct address is unr
     await new Promise<void>((resolve) => { relay.server.close(() => resolve()); relay.server.closeAllConnections(); });
   }
 }, 15_000);
+
+it.each(["direct", "relay"])("rechecks the same workspace and counts only local events after a weekly reset over %s", async (mode) => {
+  const relay = mode === "relay" ? await openRelay() : undefined;
+  const options = relay ? { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken } : {};
+  const week = 7 * 86400;
+  const start = Math.floor(Date.now() / 1000) - 3600;
+  const lookup = vi.spyOn(quota, "fetchWorkspaceQuota").mockImplementation(async () => ({
+    weeklyResetTime: start + week, weeklyWindowMinutes: week / 60, weeklyWindowPresent: true,
+    weeklyPercentage: 65, hourlyPercentage: 100, codeReviewPercentage: 100
+  }));
+  try {
+    const [primary, follower] = await Promise.all([createDevice(options), createDevice(options, true)]);
+    vi.mocked(primary.repo.refreshSharedAccountQuota).mockRestore();
+    vi.mocked(follower.repo.refreshSharedAccountQuota).mockRestore();
+    if (relay) {
+      await Promise.all([primary.service.poll(), follower.service.poll()]);
+      await primary.service.addPeerById(follower.id);
+      await follower.service.poll();
+      await follower.service.acceptRequest(follower.service.getDashboardView().pendingRequests[0]!.id, true);
+      await primary.service.poll();
+    } else {
+      await primary.service.configureDirect(await availableAddress());
+      await pair(primary, follower);
+    }
+    const id = await addAccount(primary, "cycle");
+    const dir = path.join(followerHome(getPrivateStatePaths(follower.context).root, id), "sessions");
+    await mkdir(dir, { recursive: true });
+    const record = (at: number, total: number) => JSON.stringify({
+      type: "event_msg", timestamp: new Date(at).toISOString(), payload: {
+        type: "token_count",
+        rate_limits: { primary: { resets_at: start + week, window_minutes: week / 60 } },
+        info: { last_token_usage: { input_tokens: total, output_tokens: 0, total_tokens: total } }
+      }
+    });
+    await writeFile(path.join(dir, "rollout.jsonl"),
+      [record(start * 1000 - 1, 901), record(start * 1000, 12), record(start * 1000 + 1, 34)].join("\n") + "\n");
+    await primary.service.startCredentialSyncWithPeer([id], follower.id);
+    const read = async () => {
+      await follower.service.poll();
+      await primary.service.poll();
+      return primary.service.getDashboardView().accountUsageSources?.find((s) => s.accountId === id);
+    };
+    const expected = { windowStartedAt: start * 1000, tokenUsage: {
+      status: "tracking", startAt: start, resetAt: start + week, totalTokens: 46
+    } };
+    await expect.poll(read, { timeout: 5000 }).toMatchObject(expected);
+    await expect.poll(async () => (await primary.repo.getAccount(id))?.quotaSummary).toMatchObject({
+      weeklyResetTime: start + week, weeklyPercentage: 65
+    });
+    expect(lookup.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(lookup.mock.calls.every(([, workspace]) => workspace === "fixture-cycle")).toBe(true);
+    const saved = await follower.repo.getTokens(id);
+    await follower.repo.updateQuota(id, {
+      weeklyResetTime: start - 19 * 86400, weeklyWindowMinutes: week / 60, weeklyWindowPresent: true,
+      weeklyPercentage: 9, hourlyPercentage: 100, codeReviewPercentage: 100
+    });
+    await primary.service.refreshRemoteAccountUsage(id);
+    await expect.poll(read, { timeout: 5000 }).toMatchObject({ ...expected, refreshStatus: "updated" });
+    expect((await follower.repo.getAccount(id))?.quotaSummary).toMatchObject({
+      weeklyResetTime: start + week, weeklyPercentage: 65
+    });
+    lookup.mockRejectedValueOnce(new Error("network unavailable"));
+    await primary.service.refreshRemoteAccountUsage(id);
+    await expect.poll(read, { timeout: 5000 }).toMatchObject({ quotaUnavailable: true });
+    expect((await read())?.tokenUsage).toBeUndefined();
+    await primary.service.refreshRemoteAccountUsage(id);
+    await expect.poll(read, { timeout: 5000 }).toMatchObject(expected);
+    expect(await follower.repo.getTokens(id)).toEqual(saved);
+  } finally {
+    lookup.mockRestore();
+    relay?.server.close();
+  }
+}, 20_000);
 
 it("sends both isolated profiles to the primary on direct sync and manual refresh", async () => {
   const primary = await createDevice();

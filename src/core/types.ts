@@ -49,6 +49,8 @@ export type CodexAccountSharingState = "shared" | "received" | "return_pending";
 
 /** Local role for a durable cross-device credential sync. */
 export interface CodexAccountCredentialSyncInfo {
+  /** Local quota lookup failed. Does not affect authentication or account health. */
+  quotaCheckFailed?: boolean;
   transport?: "direct";
   syncId: string;
   role: "primary" | "follower";

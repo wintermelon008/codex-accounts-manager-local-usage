@@ -137,6 +137,24 @@ describe("quota cache invalidation", () => {
     expect(secondResult.quota?.hourlyPercentage).toBe(80);
   });
 
+  it("isolates pending and cached quota by local sharing role and relationship", async () => {
+    const sync = { syncId: "shared", peerUserId: "remote", since: 1 };
+    const primary = { ...account, credentialSync: { ...sync, role: "primary" as const } };
+    const follower = { ...account, credentialSync: { ...sync, role: "follower" as const } };
+    const pending = createDeferredResponse();
+    fetchWithTimeoutMock.mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(createUsageResponse(20))
+      .mockResolvedValueOnce(createUsageResponse(30));
+    const primaryProbe = refreshQuota(primary, tokens, true);
+    const followerProbe = refreshQuota(follower, tokens, true);
+    pending.resolve(createUsageResponse(10));
+    expect((await primaryProbe).quota?.hourlyPercentage).toBe(90);
+    expect((await followerProbe).quota?.hourlyPercentage).toBe(80);
+    const replacement = { ...follower, credentialSync: { ...follower.credentialSync, syncId: "new" } };
+    expect((await refreshQuota(replacement, tokens)).quota?.hourlyPercentage).toBe(70);
+    expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(3);
+  });
+
   it("interprets fractional used_percent values as ratios", async () => {
     fetchWithTimeoutMock.mockResolvedValueOnce(
       new Response(

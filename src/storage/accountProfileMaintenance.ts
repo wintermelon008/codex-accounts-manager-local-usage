@@ -44,6 +44,7 @@ export function applyQuotaUpdate(params: {
     });
   }
   if (nextQuotaSummary) {
+    if (params.account.credentialSync) delete params.account.credentialSync.quotaCheckFailed;
     params.account.quotaSummary = nextQuotaSummary;
     params.account.lastQuotaAt = params.now;
   }

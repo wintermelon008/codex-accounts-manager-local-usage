@@ -91,7 +91,7 @@ import {
 } from "../core/types";
 import type { CodexAccountSharingInfo } from "../core/types";
 import { fetchRemoteAccountProfile } from "../services/profile";
-import { clearQuotaCacheForAccount } from "../services/quota";
+import { cacheQuotaSummary, clearQuotaCacheForAccount, fetchWorkspaceQuota } from "../services/quota";
 import {
   recordHourlyActivity,
   type AccountConcurrencySnapshot,
@@ -195,6 +195,7 @@ export class AccountsRepository {
   private readonly tokenCache = new Map<string, TokenCacheEntry>();
   /** 同账号订阅刷新复用，避免较晚完成的旧请求覆盖新结果。 */
   private readonly subscriptionRefreshes = new Map<string, Promise<void>>();
+  private readonly sharedQuotaRefreshes = new Map<string, Promise<CodexAccountRecord | undefined>>();
   private readonly tokenChangeListeners = new Set<TokenChangeListener>();
   private readonly accountChangeListeners = new Set<AccountChangeListener>();
   private readonly quotaChangeListeners = new Set<QuotaChangeListener>();
@@ -1246,6 +1247,9 @@ export class AccountsRepository {
   ): Promise<CodexAccountRecord[]> {
     const entries = toSharedEntries(input).map((entry) => ({
       ...entry,
+      // Quota and its observation time belong to the local device's own probe.
+      quota: undefined,
+      quota_error: undefined,
       tokens: {
         ...entry.tokens,
         refresh_token: undefined
@@ -1789,6 +1793,95 @@ export class AccountsRepository {
       balancePoolEnabled: isSub2ApiAccount(account) || account.sharing?.direction === "outgoing" ? false : true,
       accountGroup: options.clearAccountGroup === true ? undefined : account.accountGroup
     }));
+  }
+
+  /** Probe only the specified shared login without touching renewal or the active account. */
+  async refreshSharedAccountQuota(
+    accountId: string,
+    syncId: string,
+    role: CodexAccountCredentialSyncInfo["role"] = "follower"
+  ): Promise<CodexAccountRecord | undefined> {
+    if (this.disposed || !syncId.trim()) {
+      return undefined;
+    }
+    const key = JSON.stringify([accountId, syncId, role]);
+    const pending = this.sharedQuotaRefreshes.get(key);
+    if (pending) {
+      return pending;
+    }
+    const task = this.probeSharedAccountQuota(accountId, syncId, role);
+    this.sharedQuotaRefreshes.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.sharedQuotaRefreshes.delete(key);
+    }
+  }
+
+  private async probeSharedAccountQuota(
+    accountId: string,
+    syncId: string,
+    role: CodexAccountCredentialSyncInfo["role"]
+  ): Promise<CodexAccountRecord | undefined> {
+    this.invalidateIndexCache();
+    const original = await this.getAccount(accountId);
+    const sync = original?.credentialSync;
+    if (
+      !original || sync?.role !== role || sync.syncId !== syncId ||
+      isSub2ApiAccount(original) || original.quotaMode === "none" || original.sharing
+    ) {
+      return undefined;
+    }
+    const tokens = await this.secretStore.getTokens(accountId);
+    const workspaceId = original.accountId ?? tokens?.accountId;
+    if (this.disposed) return undefined;
+    const quotaSummary = tokens?.accessToken && workspaceId && (!tokens.accountId || tokens.accountId === workspaceId)
+      ? await fetchWorkspaceQuota(tokens.accessToken, workspaceId).catch(() => undefined)
+      : undefined;
+    if (this.disposed) return undefined;
+
+    // Never hold the credential writer during a network call. A rotation,
+    // transfer or stop in the meantime invalidates the response.
+    return this.withAccountTokenWriteLease(accountId, async () => {
+      const currentTokens = await this.secretStore.getTokens(accountId);
+      if (this.disposed || toComparableTokenSnapshot(currentTokens) !== toComparableTokenSnapshot(tokens)) {
+        return undefined;
+      }
+      await this.flushPendingSave({ throwOnError: true });
+      this.invalidateIndexCache();
+      const index = await this.readIndex();
+      const account = index.accounts.find((item) => item.id === accountId);
+      const current = account?.credentialSync;
+      if (
+        this.disposed || !account || current?.role !== role || current.syncId !== syncId ||
+        current.peerUserId !== sync.peerUserId || current.transport !== sync.transport || current.since !== sync.since ||
+        account.accountId !== original.accountId || account.organizationId !== original.organizationId ||
+        isSub2ApiAccount(account) || account.quotaMode === "none" || account.sharing
+      ) {
+        return undefined;
+      }
+      if (account.lastQuotaAt !== original.lastQuotaAt) {
+        return account;
+      }
+      if (!quotaSummary) {
+        // Preserve history and auth state. A cached reply must not resurrect
+        // this failed measurement while another window is reading the index.
+        if (!current.quotaCheckFailed) {
+          current.quotaCheckFailed = true;
+          clearQuotaCacheForAccount(accountId);
+          this.writeIndex(index);
+          await this.flushPendingSave({ throwOnError: true });
+        }
+        return undefined;
+      }
+      const previousQuota = account.quotaSummary;
+      applyQuotaUpdate({ account, quotaSummary, now: Date.now() });
+      this.writeIndex(index);
+      await this.flushPendingSave({ throwOnError: true });
+      cacheQuotaSummary(account, quotaSummary);
+      this.notifyQuotaChanged({ accountId, previousQuota, nextQuota: account.quotaSummary, refreshed: true, failed: false });
+      return account;
+    });
   }
 
   /**

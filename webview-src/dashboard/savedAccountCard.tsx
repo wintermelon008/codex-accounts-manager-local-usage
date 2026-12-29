@@ -179,7 +179,13 @@ export function SavedAccountCard(props: {
   ]
     .filter(Boolean)
     .join(" ");
-  const visibleMetrics = virtual ? [] : account.metrics.filter((metric) => metric.visible);
+  const localQuotaFailed = account.tokenUsageSources?.some((row) => !row.syncId && row.quotaUnavailable);
+  const visibleMetrics = virtual ? [] : account.metrics.filter((metric) => metric.visible).map((metric) => {
+    if (account.credentialSyncRole && (localQuotaFailed || (metric.resetAt != null && metric.resetAt * 1000 <= now))) {
+      return { ...metric, percentage: undefined, requestsLeft: undefined, requestsLimit: undefined, resetAt: undefined };
+    }
+    return metric;
+  });
   const usageCopy = sharedUsageCopy[props.lang === "zh" || props.lang === "zh-hant" ? props.lang : "en"];
   const refreshFollowerUsage =
     syncPrimary &&
@@ -350,7 +356,10 @@ export function SavedAccountCard(props: {
           ) : null}
           {account.tokenUsageSources?.length ? (
             <div class="saved-token-usage-sources">
-              {account.tokenUsageSources.map((source) => {
+              {account.tokenUsageSources.map((report) => {
+                const source = report.tokenUsage && report.tokenUsage.resetAt * 1000 <= now
+                  ? { ...report, tokenUsage: undefined, cycleMismatch: true }
+                  : report;
                 const status = resolveUsageRefreshStatus(source, now);
                 const calculatedAt = source.calculatedAt ?? source.tokenUsage?.calculatedAt;
                 const startedAt = usageWindowStart(source, account.metrics);
@@ -851,7 +860,6 @@ function usageWindowStart(source: DashboardAccountUsageSourceViewModel, metrics:
   const usage = source.tokenUsage;
   if (usage?.status !== "tracking") return undefined;
   const minutes = metrics.find((metric) => metric.key === usage.window)?.windowMinutes;
-  // Older peers report resetAt in seconds. Use their reset, even for an offline device.
   const start = source.windowStartedAt ?? (minutes && minutes > 0 ? (usage.resetAt - minutes * 60) * 1000 : undefined);
   const observed = usage.calculatedAt ?? source.calculatedAt;
   if (!start || start <= 0 || start >= usage.resetAt * 1000 || (observed && start > observed)) return undefined;
@@ -889,6 +897,9 @@ const sharedUsageCopy = {
 };
 
 function resolveUsageRefreshStatus(source: DashboardAccountUsageSourceViewModel, now: number) {
+  if (source.quotaUnavailable || source.cycleMismatch) {
+    if (source.refreshStatus !== "pending" && source.refreshStatus !== "timedOut") return undefined;
+  }
   if (source.refreshStatus === "pending" && source.refreshExpiresAt !== undefined && source.refreshExpiresAt <= now) {
     return "timedOut";
   }
@@ -899,6 +910,12 @@ function formatAccountTokenUsageSource(
   source: NonNullable<DashboardAccountViewModel["tokenUsageSources"]>[number],
   lang: DashboardState["lang"]
 ): string {
+  if (source.quotaUnavailable) {
+    return lang === "zh" ? "配额查询失败" : lang === "zh-hant" ? "配額查詢失敗" : "Quota check failed";
+  }
+  if (source.cycleMismatch) {
+    return lang === "zh" ? "周期不一致" : lang === "zh-hant" ? "週期不一致" : "Different cycle";
+  }
   if (!source.tokenUsage) {
     return source.stale
       ? lang === "zh"

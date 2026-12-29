@@ -1,5 +1,7 @@
 import { ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS } from "../utils/quotaWindows";
 export { ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS } from "../utils/quotaWindows";
+import { accountUsageInterval, type AccountUsageInterval } from "../domain/accountUsageInterval";
+export type { AccountUsageInterval } from "../domain/accountUsageInterval";
 import { activeIdeHome, followerHome, isFollower, personalIdeHome } from "../codex/followerHome";
 import { randomUUID } from "node:crypto";
 import { isFollowerDirectory } from "../codex/ideCli";
@@ -46,6 +48,7 @@ const LEGACY_ACCOUNT_TOKEN_USAGE_CACHE_SCHEMA_VERSION = 4;
 const UNKNOWN_MODEL = "unknown";
 const PEER_REFRESH_WAIT_MS = 2_000;
 const PEER_REFRESH_POLL_MS = 50;
+const INTERVAL_REBUILD_RETRY_MS = 30_000;
 const MAX_USAGE_ATTRIBUTION_JOURNAL_BYTES = 2 * 1024 * 1024;
 const MAX_USAGE_ATTRIBUTION_LINE_BYTES = 1_024;
 const MAX_USAGE_ATTRIBUTION_THREAD_ID_LENGTH = 256;
@@ -91,6 +94,8 @@ export type AccountTokenUsageSnapshot = {
   calculatedAt?: number;
   nextRefreshAt?: number;
   windowsByAccount: Record<string, AccountTokenUsageWindow[]>;
+  /** One event-time aggregate per shared account's current quota interval, including empty intervals. */
+  exactByAccount?: Record<string, AccountTokenUsageWindow & AccountUsageInterval>;
   hourlyActivityByAccount?: Record<string, AccountActivityTurn[]>;
   /** Primary-window aggregates retained beyond the normal 31-day scan range. */
   lifetimeWindowsByAccount?: Record<string, AccountTokenUsageWindow[]>;
@@ -119,6 +124,7 @@ export async function readCachedAccountTokenUsage(
 
 export type LocalUsageCombinedScanInput = LocalUsageScanInput & {
   usageAttributionDirectory: string;
+  intervals?: ReadonlyMap<string, AccountUsageInterval>;
   sessionAccounts?: readonly SessionUsageAccount[];
   followerProfiles?: ReadonlyMap<string, string>;
   profileRoot?: string;
@@ -128,7 +134,7 @@ export type LocalUsageCombinedScanInput = LocalUsageScanInput & {
 
 type ActivityFiles = Map<string, { size: number; modified: number; owner?: string; turns: MeasuredTurn[] }>;
 
-type SessionUsageAccount = Pick<CodexAccountRecord, "id" | "userId" | "accountId" | "credentialSync">;
+type SessionUsageAccount = Pick<CodexAccountRecord, "id" | "userId" | "accountId" | "credentialSync" | "quotaSummary">;
 
 export type LocalUsageCombinedScanner = (input: LocalUsageCombinedScanInput) => Promise<LocalUsageSnapshots>;
 
@@ -226,6 +232,7 @@ export class LocalUsageAnalyticsService {
   private readonly usageAttributionDirectory: string;
   private readonly backgroundRefreshEnabled: boolean;
   private attemptedConcurrencyUpgrade = false;
+  private intervalRebuild?: { key: string; retryAt: number };
   private enabledRanges: DashboardLocalUsageRange[];
 
   constructor(private readonly options: LocalUsageAnalyticsOptions) {
@@ -294,11 +301,23 @@ export class LocalUsageAnalyticsService {
   async getSnapshots(onRefreshed?: () => void): Promise<LocalUsageSnapshots> {
     await this.syncSnapshotsFromCache();
 
+    // A warm machine total does not imply that all shared account intervals
+    // are current. Keep serving history while the scan runs under the lease.
+    const upgrading =
+      this.options.rebuildLegacyCache &&
+      !this.attemptedConcurrencyUpgrade &&
+      (!this.accountTokenUsage?.hourlyActivityByAccount ||
+        (!this.snapshot && existsSync(path.join(this.options.globalStoragePath, PREVIOUS_LOCAL_USAGE_CACHE))));
+    if (upgrading) {
+      this.attemptedConcurrencyUpgrade = true;
+    }
+    const rebuildInterval = this.options.rebuildLegacyCache && (await this.needsIntervalRebuild());
+    if (upgrading || rebuildInterval) {
+      void this.startRefresh(onRefreshed, true);
+    }
+
     if (!this.snapshot) {
-      const upgrading = this.options.rebuildLegacyCache && !this.attemptedConcurrencyUpgrade &&
-        (!this.accountTokenUsage?.hourlyActivityByAccount || existsSync(path.join(this.options.globalStoragePath, PREVIOUS_LOCAL_USAGE_CACHE)));
-      if (upgrading) this.attemptedConcurrencyUpgrade = true;
-      if (this.backgroundRefreshEnabled || upgrading) {
+      if (this.backgroundRefreshEnabled) {
         void this.startRefresh(onRefreshed);
       }
       const now = this.now();
@@ -312,16 +331,6 @@ export class LocalUsageAnalyticsService {
         ),
         accountTokenUsage: this.accountTokenUsage ?? createEmptyAccountTokenUsageSnapshot("loading", now)
       };
-    }
-
-    // Older warm caches contain token counts but no measured turn times.
-    // Keep serving the existing data while rebuilding it once under the shared lease.
-    if (
-      this.options.rebuildLegacyCache && !this.attemptedConcurrencyUpgrade &&
-      !this.accountTokenUsage?.hourlyActivityByAccount
-    ) {
-      this.attemptedConcurrencyUpgrade = true;
-      void this.startRefresh(onRefreshed, true);
     }
 
     if (isSnapshotFresh(this.snapshot, this.now())) {
@@ -346,6 +355,32 @@ export class LocalUsageAnalyticsService {
         isRefreshing: this.backgroundRefreshEnabled
       }
     };
+  }
+
+  private async needsIntervalRebuild(): Promise<boolean> {
+    if (!this.options.listAccounts || this.refreshPromise) {
+      return false;
+    }
+    const accounts = await this.options.listAccounts().catch(() => []);
+    const now = this.now();
+    const missing: Array<[string, AccountUsageInterval]> = [];
+    for (const account of accounts) {
+      const interval = account.credentialSync && accountUsageInterval(account, now);
+      if (interval && !currentIntervalUsage(this.accountTokenUsage, account.id, interval)) {
+        missing.push([account.id, interval]);
+      }
+    }
+    if (!missing.length) {
+      return false;
+    }
+    // A failed scan also requests a dashboard publish. Bound retries for the
+    // same intervals, without delaying another account's quota reset.
+    const key = JSON.stringify(missing.sort(([a], [b]) => a.localeCompare(b)));
+    if (this.intervalRebuild?.key === key && now < this.intervalRebuild.retryAt) {
+      return false;
+    }
+    this.intervalRebuild = { key, retryAt: now + INTERVAL_REBUILD_RETRY_MS };
+    return true;
   }
 
   private async syncSnapshotsFromCache(): Promise<boolean> {
@@ -478,7 +513,7 @@ export class LocalUsageAnalyticsService {
       if (stopped) return;
       dirty = true;
       if (busy || timer) return;
-      timer = setTimeout(async () => {
+      const scanActivity = async () => {
         timer = undefined;
         busy = true;
         dirty = false;
@@ -497,7 +532,8 @@ export class LocalUsageAnalyticsService {
           busy = false;
           if (dirty) schedule();
         }
-      }, 350);
+      };
+      timer = setTimeout(() => { void scanActivity(); }, 350);
       timer.unref?.();
     };
     const watcher = watch(root, { recursive: true, persistent: false }, (_, name) => {
@@ -518,10 +554,18 @@ export class LocalUsageAnalyticsService {
     // Live sync membership determines attribution for account cards and peers.
     // A local total does not depend on the current login or membership.
     const accounts = (await this.options.listAccounts?.()) ?? [];
+    const now = this.now();
+    const intervals = new Map<string, AccountUsageInterval>();
     const followerProfiles = new Map<string, string>();
     for (const account of accounts) {
       if (isFollower(account)) {
         followerProfiles.set(account.id, followerHome(this.options.globalStoragePath, account.id));
+      }
+      if (!activityFiles && account.credentialSync) {
+        const interval = accountUsageInterval(account, now);
+        if (interval) {
+          intervals.set(account.id, interval);
+        }
       }
     }
     const sessionAccounts =
@@ -530,12 +574,13 @@ export class LocalUsageAnalyticsService {
       sessionsPath: this.options.sessionsPath ?? defaultSessionsPath(this.options.globalStoragePath),
       followerProfiles,
       profileRoot: this.options.globalStoragePath,
+      ...(intervals.size > 0 && { intervals }),
       ...(activityFiles && { activityFiles }),
       accountOnly,
       periodDays,
       shortPeriodDays: LOCAL_USAGE_SHORT_PERIOD_DAYS,
       timeZone: this.timeZone,
-      now: this.now(),
+      now,
       usageAttributionDirectory: this.usageAttributionDirectory,
       sessionAccounts
     });
@@ -712,7 +757,7 @@ export async function scanLocalUsageAndAccountTokenUsage(
 }
 
 async function scanLocalUsageSessionsInternal(
-  input: LocalUsageScanInput,
+  input: LocalUsageScanInput & Pick<LocalUsageCombinedScanInput, "intervals">,
   attribution: UsageAttributionIndex,
   sessionAccounts?: ReadonlyMap<string, string | null>,
   followerProfiles: ReadonlyMap<string, string> = new Map(),
@@ -725,6 +770,10 @@ async function scanLocalUsageSessionsInternal(
   const measuredTurns: MeasuredTurn[] = [];
   const accountUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
   const accountLifetimeUsageWindows = new Map<string, Map<string, AccountTokenUsageWindow>>();
+  const exact = new Map<string, AccountTokenUsageWindow & AccountUsageInterval>();
+  for (const [id, interval] of input.intervals ?? []) {
+    exact.set(id, { ...interval, eventCount: 0, lastObservedAt: 0, byModel: [], ...emptyTotals() });
+  }
   const tracksAccountUsage = attribution.recordCount > 0 || Boolean(sessionAccounts?.size) || followerProfiles.size > 0;
   const root = profileRoot ?? inferProfileRoot(input.sessionsPath);
   const sources = await usageSources(input.sessionsPath, followerProfiles, root, accountOnly);
@@ -736,6 +785,7 @@ async function scanLocalUsageSessionsInternal(
         attribution.recordCount > 0 ? "ready" : "unavailable",
         accountUsageWindows,
         accountLifetimeUsageWindows,
+        exact,
         input.now
       )
     };
@@ -755,7 +805,7 @@ async function scanLocalUsageSessionsInternal(
   const sourceFiles = new Set<string>();
   const total = empty.total;
   let eventCount = 0;
-  let attributedEventCount = 0;
+  let hasAttributedUsage = attribution.recordCount > 0;
 
   // mtime must be at least as recent as the newest record in a session file.
   // Account quota windows can be longer than the 14-day local dashboard, so
@@ -817,6 +867,18 @@ async function scanLocalUsageSessionsInternal(
 
       observation.turn?.observe(observation.attributionAccountId, observation.usage.totalTokens, observation.timestamp);
       if (activityFiles) return;
+      // A provider bucket can span a quota reset, or a token event can omit
+      // rate limits entirely. Count each attributed delta once by event time.
+      const interval =
+        includesAccountUsage && observation.attributionAccountId ? exact.get(observation.attributionAccountId) : undefined;
+      if (
+        interval &&
+        observation.timestamp >= interval.startAt * 1_000 &&
+        observation.timestamp < interval.resetAt * 1_000
+      ) {
+        addWindowObservation(interval, observation.model, observation.usage, observation.timestamp);
+        hasAttributedUsage = true;
+      }
       if (includesAccountUsage && observation.attributionAccountId && observation.quotaWindows.length > 0) {
         addAccountTokenUsage(
           accountUsageWindows,
@@ -836,7 +898,7 @@ async function scanLocalUsageSessionsInternal(
             observation.timestamp
           );
         }
-        attributedEventCount += 1;
+        hasAttributedUsage = true;
       }
 
       if (includesShortUsage) {
@@ -1122,9 +1184,10 @@ async function scanLocalUsageSessionsInternal(
     localUsage,
     accountTokenUsage: {
       ...createAccountTokenUsageSnapshot(
-        attributedEventCount > 0 || attribution.recordCount > 0 ? "ready" : "unavailable",
+        hasAttributedUsage ? "ready" : "unavailable",
         accountUsageWindows,
         accountLifetimeUsageWindows,
+        exact,
         input.now
       ),
       hourlyActivityByAccount: scanConcurrency(measuredTurns)
@@ -1139,6 +1202,21 @@ export function isSnapshotFresh(snapshot: DashboardLocalUsageViewModel, now: num
   return snapshot.calculatedAt != null && now - snapshot.calculatedAt < LOCAL_USAGE_CACHE_TTL_MS;
 }
 
+export function currentIntervalUsage(
+  snapshot: AccountTokenUsageSnapshot | undefined,
+  accountId: string,
+  current: AccountUsageInterval
+): (AccountTokenUsageWindow & AccountUsageInterval) | undefined {
+  const usage = snapshot?.exactByAccount?.[accountId];
+  const at = snapshot?.calculatedAt;
+  if (!usage || at == null || at < current.startAt * 1_000 || at >= current.resetAt * 1_000) {
+    return undefined;
+  }
+  return usage.window === current.window && usage.startAt === current.startAt && usage.resetAt === current.resetAt
+    ? usage
+    : undefined;
+}
+
 export function findAccountTokenUsageWindow(
   snapshot: AccountTokenUsageSnapshot | undefined,
   accountId: string,
@@ -1150,6 +1228,10 @@ export function findAccountTokenUsageWindow(
     return undefined;
   }
   const targetResetAt = Math.floor(resetAt);
+  const endMs = targetResetAt * 1_000;
+  if (snapshot.calculatedAt != null && snapshot.calculatedAt >= endMs) {
+    return undefined;
+  }
   const accountWindows = snapshot.windowsByAccount[accountId];
   // Some provider reset timestamps are derived from a moving countdown rather
   // than a fixed boundary. When the current window duration is known, use the
@@ -1158,13 +1240,16 @@ export function findAccountTokenUsageWindow(
   const normalizedWindowMinutes =
     windowMinutes != null && Number.isFinite(windowMinutes) && windowMinutes > 0 ? windowMinutes : undefined;
   const matchingWindows = accountWindows?.filter((candidate) => {
-    if (candidate.window !== window) {
+    if (
+      candidate.window !== window ||
+      candidate.lastObservedAt >= endMs ||
+      (snapshot.calculatedAt != null && candidate.lastObservedAt > snapshot.calculatedAt)
+    ) {
       return false;
     }
     if (normalizedWindowMinutes != null) {
       const windowStartAt = (targetResetAt - normalizedWindowMinutes * 60) * 1_000;
-      const latestObservedAt = snapshot.calculatedAt ?? Number.POSITIVE_INFINITY;
-      return candidate.lastObservedAt >= windowStartAt && candidate.lastObservedAt <= latestObservedAt;
+      return candidate.lastObservedAt >= windowStartAt;
     }
     return Math.abs(candidate.resetAt - targetResetAt) <= ACCOUNT_USAGE_RESET_DRIFT_TOLERANCE_SECONDS;
   });
@@ -1614,13 +1699,18 @@ function createAccountTokenUsageSnapshot(
   status: AccountTokenUsageSnapshot["status"],
   windowsByAccount: Map<string, Map<string, AccountTokenUsageWindow>>,
   lifetimeWindowsByAccount: Map<string, Map<string, AccountTokenUsageWindow>>,
+  exact: ReadonlyMap<string, AccountTokenUsageWindow & AccountUsageInterval>,
   calculatedAt: number
 ): AccountTokenUsageSnapshot {
   const serializedWindows = serializeAccountUsageWindows(windowsByAccount);
   const serializedLifetimeWindows = serializeAccountUsageWindows(lifetimeWindowsByAccount);
+  for (const interval of exact.values()) {
+    interval.byModel.sort((a, b) => b.totalTokens - a.totalTokens || a.model.localeCompare(b.model));
+  }
   return {
     ...createEmptyAccountTokenUsageSnapshot(status, calculatedAt),
     windowsByAccount: serializedWindows,
+    ...(exact.size > 0 && { exactByAccount: Object.fromEntries(exact) }),
     lifetimeWindowsByAccount: serializedLifetimeWindows,
     lifetimeByAccount: aggregateAccountLifetimeUsage(serializedLifetimeWindows)
   };
@@ -2001,11 +2091,20 @@ function addAccountTokenUsage(
       };
       accountWindows.set(key, target);
     }
-    addTotals(target, usage);
-    addTotals(getOrCreateAccountModelBucket(target.byModel, model), usage);
-    target.eventCount += 1;
-    target.lastObservedAt = Math.max(target.lastObservedAt, observedAt);
+    addWindowObservation(target, model, usage, observedAt);
   }
+}
+
+function addWindowObservation(
+  target: AccountTokenUsageWindow,
+  model: string,
+  usage: DashboardLocalUsageTokenTotals,
+  observedAt: number
+): void {
+  addTotals(target, usage);
+  addTotals(getOrCreateAccountModelBucket(target.byModel, model), usage);
+  target.eventCount += 1;
+  target.lastObservedAt = Math.max(target.lastObservedAt, observedAt);
 }
 
 async function readUsageAttributionIndex(directory: string): Promise<UsageAttributionIndex> {
@@ -2685,8 +2784,11 @@ function parseAccountTokenUsageCache(raw: string): AccountTokenUsageCache | unde
 
 function normalizeAccountTokenUsageSnapshot(snapshot: AccountTokenUsageSnapshot): AccountTokenUsageSnapshot {
   const lifetimeWindowsByAccount = snapshot.lifetimeWindowsByAccount ?? getPersistedLifetimeWindows(snapshot);
+  // A malformed optional interval must not invalidate retained lifetime history.
+  const { exactByAccount, ...base } = snapshot;
   return {
-    ...snapshot,
+    ...base,
+    ...(isExactUsageMap(exactByAccount, snapshot.calculatedAt) && { exactByAccount }),
     lifetimeWindowsByAccount,
     lifetimeByAccount: snapshot.lifetimeByAccount ?? aggregateAccountLifetimeUsage(lifetimeWindowsByAccount)
   };
@@ -2800,6 +2902,35 @@ function isUsageStatus(value: unknown): value is DashboardLocalUsageViewModel["s
 }
 
 function isAccountTokenUsageWindow(value: unknown): value is AccountTokenUsageWindow {
+  return isWindowTotals(value) && value.lastObservedAt > 0;
+}
+
+function isExactUsageMap(value: unknown, calculatedAt: number | undefined): boolean {
+  const entries = asRecord(value);
+  if (!entries || calculatedAt == null) {
+    return false;
+  }
+  return Object.entries(entries).every(([id, usage]) => {
+    const startAt = asRecord(usage)?.["startAt"];
+    if (
+      !id ||
+      id.length > MAX_USAGE_ATTRIBUTION_THREAD_ID_LENGTH ||
+      !isFiniteNumber(startAt) ||
+      startAt <= 0 ||
+      !isWindowTotals(usage) ||
+      startAt * 1_000 > calculatedAt ||
+      calculatedAt >= usage.resetAt * 1_000
+    ) {
+      return false;
+    }
+    if (!usage.eventCount) {
+      return usage.lastObservedAt === 0 && usage.totalTokens === 0 && usage.byModel.length === 0;
+    }
+    return usage.lastObservedAt >= startAt * 1_000 && usage.lastObservedAt <= calculatedAt;
+  });
+}
+
+function isWindowTotals(value: unknown): value is AccountTokenUsageWindow {
   const candidate = asRecord(value);
   return Boolean(
     candidate &&
@@ -2809,7 +2940,6 @@ function isAccountTokenUsageWindow(value: unknown): value is AccountTokenUsageWi
     isFiniteNumber(candidate["eventCount"]) &&
     candidate["eventCount"] >= 0 &&
     isFiniteNumber(candidate["lastObservedAt"]) &&
-    candidate["lastObservedAt"] > 0 &&
     isTokenTotals(candidate) &&
     Array.isArray(candidate["byModel"]) &&
     candidate["byModel"].every(isUsageModel)

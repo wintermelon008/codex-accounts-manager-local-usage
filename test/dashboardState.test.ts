@@ -135,6 +135,41 @@ describe("buildMetrics", () => {
 });
 
 describe("resolveAccountTokenUsage", () => {
+  it("does not reuse a legacy report from a past week even after a fresh scan", () => {
+    const startAt = Date.parse("2026-12-29T07:35:42+08:00") / 1000;
+    const resetAt = startAt + 7 * 86400;
+    const now = (startAt + 60) * 1000;
+    const totals = {
+      byModel: [], cachedInputTokens: 0, reasoningOutputTokens: 0, outputTokens: 0,
+      eventCount: 1, lastObservedAt: now - 1, window: "weekly" as const, startAt, resetAt
+    };
+    const account = {
+      id: "shared", email: "account@example.com", isActive: true, createdAt: 1, updatedAt: 1,
+      credentialSync: { role: "primary" as const, syncId: "sync", peerUserId: "peer", since: 1 },
+      quotaSummary: { weeklyWindowPresent: true, weeklyWindowMinutes: 10080, weeklyResetTime: resetAt,
+        hourlyPercentage: 100, weeklyPercentage: 65, codeReviewPercentage: 100 }
+    };
+    const localUsage = resolveAccountTokenUsage(account, {
+      status: "ready", isRefreshing: false, calculatedAt: now, windowsByAccount: {},
+      exactByAccount: { shared: { ...totals, totalTokens: 31, inputTokens: 31 } }
+    }, now);
+    const peer = { accountId: account.id, syncId: "sync", sourceRole: "follower" as const,
+      sourceUserId: "peer", sourceLabel: "peer", calculatedAt: now };
+    const usage = { ...totals, totalTokens: 27, inputTokens: 27, status: "tracking" as const };
+    const rows = resolveAccountUsageSources(account, localUsage, undefined, {
+      userId: "self", displayName: "Self", relayConfigured: true, peers: [], pendingRequests: [],
+      accountUsageSources: [
+        { ...peer, tokenUsage: usage },
+        { ...peer, tokenUsage: { ...usage, startAt: undefined, resetAt: startAt - 19 * 86400 } },
+        { ...peer, tokenUsage: { ...usage, startAt: startAt - 86400 } }
+      ]
+    }, "zh", now);
+    expect(rows?.map((row) => row.tokenUsage?.totalTokens)).toEqual([31, 27, undefined, undefined]);
+    expect(rows?.map((row) => row.windowStartedAt)).toEqual([startAt * 1000, startAt * 1000, undefined, undefined]);
+    expect(rows?.slice(2).every((row) => row.cycleMismatch)).toBe(true);
+    expect(account.quotaSummary.weeklyPercentage).toBe(65);
+  });
+
   it("keeps follower cards local even when a shared usage source is present in state", () => {
     const localTokenUsage = {
       status: "waiting" as const,
@@ -292,7 +327,7 @@ describe("resolveAccountTokenUsage", () => {
     const snapshot: AccountTokenUsageSnapshot = {
       status: "ready",
       isRefreshing: false,
-      calculatedAt: weeklyResetAt * 1_000,
+      calculatedAt: weeklyResetAt * 1_000 - 1,
       windowsByAccount: {
         account: [
           {

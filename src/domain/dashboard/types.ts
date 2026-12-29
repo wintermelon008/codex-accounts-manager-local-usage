@@ -574,7 +574,9 @@ export interface DashboardAccountUsageSourceViewModel {
   sourceLabel: string;
   sourceRole: "primary" | "follower";
   syncId?: string;
-  windowStartedAt?: number; // Unix milliseconds, preserved for cached device reports.
+  windowStartedAt?: number; // Unix milliseconds.
+  cycleMismatch?: boolean;
+  quotaUnavailable?: boolean;
   calculatedAt?: number;
   receivedAt?: number;
   refreshStatus?: DashboardAccountUsageRefreshStatus;
@@ -602,6 +604,7 @@ export interface DashboardProviderAccountCardViewModel {
 export interface DashboardAccountTokenUsageViewModel extends DashboardLocalUsageTokenTotals {
   byModel: DashboardLocalUsageModelViewModel[];
   window: "hourly" | "weekly";
+  startAt?: number; // Unix seconds, absent on older peers.
   resetAt: number;
   calculatedAt?: number;
   status: "loading" | "tracking" | "waiting";

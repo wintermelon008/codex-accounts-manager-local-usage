@@ -6,6 +6,7 @@ import {
   DashboardSharingViewModel
 } from "../../domain/dashboard/types";
 import type { AccountTokenUsageSnapshot } from "../../services/localUsageAnalytics";
+import { accountUsageInterval } from "../../domain/accountUsageInterval";
 import { resolveAccountLifetimeTokenUsage, resolveAccountTokenUsage } from "./accountTokenUsage";
 
 export { resolveAccountLifetimeTokenUsage, resolveAccountTokenUsage } from "./accountTokenUsage";
@@ -307,7 +308,8 @@ export function resolveAccountUsageSources(
   tokenUsage: DashboardAccountViewModel["tokenUsage"],
   lifetimeTokenUsage: DashboardAccountViewModel["lifetimeTokenUsage"],
   sharing: DashboardSharingViewModel | undefined,
-  lang: DashboardState["lang"]
+  lang: DashboardState["lang"],
+  nowMs = Date.now()
 ): DashboardAccountViewModel["tokenUsageSources"] {
   if (!sharing) {
     return undefined;
@@ -346,16 +348,32 @@ export function resolveAccountUsageSources(
             source.accountId === account.id && source.syncId !== undefined && primarySyncIds?.has(source.syncId)
         )
       : [];
+  const interval = accountUsageInterval(account, nowMs);
   return [
     {
       sourceUserId: sharing.userId,
       sourceLabel: localLabel,
       sourceRole: accountSyncRole,
       calculatedAt: tokenUsage?.calculatedAt,
+      windowStartedAt: tokenUsage?.startAt == null ? undefined : tokenUsage.startAt * 1000,
+      quotaUnavailable: !interval && Boolean(account.credentialSync?.quotaCheckFailed || account.quotaError),
       tokenUsage,
       lifetimeTokenUsage
     },
-    ...remote
+    ...remote.map((source) => {
+      const usage = source.tokenUsage;
+      if (!usage) return source;
+      const observed = usage.calculatedAt ?? source.calculatedAt;
+      const start = usage.startAt ?? (source.windowStartedAt == null ? undefined : source.windowStartedAt / 1000);
+      // A fresh scan can still contain a previous cycle on a legacy device.
+      // Compare boundaries, never copy the primary's quota into a remote row.
+      if (!interval || usage.window !== interval.window || usage.resetAt !== interval.resetAt ||
+          (start != null && start !== interval.startAt) ||
+          (observed != null && (observed < interval.startAt * 1000 || observed >= interval.resetAt * 1000))) {
+        return { ...source, tokenUsage: undefined, windowStartedAt: undefined, cycleMismatch: true };
+      }
+      return start == null ? source : { ...source, windowStartedAt: start * 1000 };
+    })
   ];
 }
 

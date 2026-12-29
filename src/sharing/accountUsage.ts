@@ -92,7 +92,9 @@ export function resolveReceivedAccountLifetimeUsage(
   entry: AccountUsageEntry | undefined
 ): DashboardAccountLifetimeTokenUsageViewModel | undefined {
   const history = source?.usageHistory?.find((record) => record.accountId === accountId);
-  const periods = [...(history?.periods ?? [])];
+  // Legacy reports could include activity after their own reset. Keep the
+  // stored history, but never count a known cross-cycle total as one period.
+  const periods = (history?.periods ?? []).filter((period) => period.endAt <= period.usage.resetAt);
   if (!history) {
     recordUsagePeriod(periods, entry?.tokenUsage, undefined);
   }
@@ -117,10 +119,11 @@ function recordUsagePeriod(
   }
   const minutes = usage.window === "hourly" ? quota?.hourlyWindowMinutes : quota?.weeklyWindowMinutes;
   const observedAt = getUsageObservedAt(usage);
+  if (observedAt != null && observedAt >= usage.resetAt * 1000) return;
   const endAt = observedAt === undefined ? usage.resetAt : (observedAt + 1) / 1_000;
-  const quotaStartAt = minutes != null && Number.isFinite(minutes) && minutes > 0
+  const quotaStartAt = usage.startAt ?? (minutes != null && Number.isFinite(minutes) && minutes > 0
     ? usage.resetAt - minutes * 60
-    : undefined;
+    : undefined);
   const startAt = quotaStartAt !== undefined && quotaStartAt < endAt ? quotaStartAt : undefined;
   const samePeriod = periods.findIndex((period) =>
     period.usage.window === usage.window &&

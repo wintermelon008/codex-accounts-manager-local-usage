@@ -43,6 +43,9 @@ import { mirrorAideckCodexAccount } from "../src/storage/aideckCodexStorage";
 import { buildAccountStorageId } from "../src/utils/accountIdentity";
 import * as accountState from "../src/application/accounts/accountState";
 import { resolveAccountConcurrencySnapshot } from "../src/application/accounts/accountConcurrency";
+import * as network from "../src/utils/network";
+import { QUOTA_USAGE_URL } from "../src/infrastructure/config/apiEndpoints";
+import { refreshQuota } from "../src/services/quota";
 
 function createJwt(payload: Record<string, unknown>): string {
   const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -142,6 +145,121 @@ describe("AccountsRepository token persistence", () => {
       process.env.AIDECK_DATA_DIR = originalAideckDataDir;
     }
     await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  describe("shared account quota probes", () => {
+    const tokens = createTokens("shared-workspace");
+    const sync = { role: "follower" as const, syncId: "sync", peerUserId: "owner", since: 1 };
+    const resetAt = Math.floor(Date.now() / 1000) + 3600;
+    const usage = (reset: number | undefined) => Response.json({
+      rate_limit: { primary_window: { used_percent: 31, reset_at: reset, limit_window_seconds: 604800 } }
+    });
+    const store = vi.fn();
+    const fetchQuota = vi.fn<typeof network.fetchWithTimeout>();
+    let repo: AccountsRepository;
+    let id: string;
+
+    beforeEach(async () => {
+      vi.spyOn(network, "fetchWithTimeout").mockImplementation(fetchQuota.mockReset());
+      repo = new AccountsRepository({
+        globalStorageUri: { fsPath: tempDir },
+        secrets: { get: vi.fn(), store, delete: vi.fn() }
+      });
+      const [account] = await repo.importSharedAccountsForCredentialSync({
+        account_id: tokens.accountId,
+        tokens: { id_token: tokens.idToken, access_token: tokens.accessToken },
+        quota: { weekly_window_present: true, weekly_percentage: 19, weekly_reset_time: 1, weekly_window_minutes: 10080 },
+        quota_error: { message: "primary error" }
+      }, sync);
+      id = account!.id;
+      store.mockClear();
+    });
+
+    afterEach(() => {
+      repo.dispose();
+      vi.restoreAllMocks();
+    });
+
+    it("discards the imported quota, coalesces concurrent probes and never writes login credentials", async () => {
+      const imported = await repo.getAccount(id);
+      expect(imported?.quotaSummary).toBeUndefined();
+      expect(imported?.lastQuotaAt).toBeUndefined();
+      expect(imported?.quotaError).toBeUndefined();
+      const changed = vi.fn();
+      repo.onDidUpdateQuota(changed);
+      fetchQuota.mockResolvedValueOnce(usage(resetAt));
+      const results = await Promise.all([repo.refreshSharedAccountQuota(id, "sync"), repo.refreshSharedAccountQuota(id, "sync")]);
+      expect(fetchQuota).toHaveBeenCalledOnce();
+      const [url, init] = fetchQuota.mock.calls[0]!;
+      expect(url).toBe(QUOTA_USAGE_URL);
+      expect(new Headers(init?.headers).get("ChatGPT-Account-Id")).toBe(tokens.accountId);
+      expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${tokens.accessToken}`);
+      for (const result of results) {
+        expect(result?.quotaSummary).toMatchObject({ weeklyResetTime: resetAt, weeklyPercentage: 69 });
+      }
+      expect(changed).toHaveBeenCalledOnce();
+      fetchQuota.mockResolvedValueOnce(usage(undefined));
+      await repo.refreshSharedAccountQuota(id, "sync");
+      expect(fetchQuota).toHaveBeenCalledTimes(2);
+      expect((await repo.getAccount(id))?.quotaSummary?.weeklyResetTime).toBeUndefined();
+      expect((await repo.getAccount(id))?.quotaSummary?.weeklyPercentage).toBe(69);
+      const cached = await refreshQuota(results[0]!, tokens);
+      expect(cached.quota?.weeklyResetTime).toBeUndefined();
+      expect(cached.quota?.weeklyPercentage).toBe(69);
+      expect(fetchQuota).toHaveBeenCalledTimes(2);
+      expect(store).not.toHaveBeenCalled();
+      expect(writeAuthFileMock).not.toHaveBeenCalled();
+      expect(fetchSubscriptionStatusMock).not.toHaveBeenCalled();
+    });
+
+    it("checks the active role and sync, and never retries an unscoped workspace", async () => {
+      await repo.setAccountCredentialSyncInfo(id, { ...sync, role: "primary" });
+      expect(await repo.refreshSharedAccountQuota(id, "sync")).toBeUndefined();
+      expect(await repo.refreshSharedAccountQuota(id, "other", "primary")).toBeUndefined();
+      expect(fetchQuota).not.toHaveBeenCalled();
+      fetchQuota.mockResolvedValueOnce(new Response("no active workspace", { status: 403 }));
+      expect(await repo.refreshSharedAccountQuota(id, "sync", "primary")).toBeUndefined();
+      expect((await repo.getAccount(id))?.credentialSync?.quotaCheckFailed).toBe(true);
+      expect(fetchQuota).toHaveBeenCalledOnce();
+      fetchQuota.mockResolvedValueOnce(new Response("no active workspace", { status: 403 }));
+      const manual = await refreshQuota((await repo.getAccount(id))!, tokens, true);
+      expect(manual.error).toBeDefined();
+      expect(fetchQuota).toHaveBeenCalledTimes(2);
+      fetchQuota.mockResolvedValueOnce(usage(resetAt));
+      expect((await repo.refreshSharedAccountQuota(id, "sync", "primary"))?.quotaSummary?.weeklyResetTime).toBe(resetAt);
+      expect((await repo.getAccount(id))?.credentialSync?.quotaCheckFailed).toBeUndefined();
+    });
+
+    it("preserves each independently queried account when multiple replies arrive together", async () => {
+      const second = createTokens("another-workspace");
+      const [other] = await repo.importSharedAccountsForCredentialSync({
+        account_id: second.accountId,
+        tokens: { id_token: second.idToken, access_token: second.accessToken }
+      }, sync);
+      fetchQuota.mockImplementation(async (_url, init) => {
+        return usage(new Headers(init?.headers).get("ChatGPT-Account-Id") === second.accountId ? resetAt + 120 : resetAt);
+      });
+      await Promise.all([repo.refreshSharedAccountQuota(id, "sync"), repo.refreshSharedAccountQuota(other!.id, "sync")]);
+      expect((await repo.getAccount(id))?.quotaSummary?.weeklyResetTime).toBe(resetAt);
+      expect((await repo.getAccount(other!.id))?.quotaSummary?.weeklyResetTime).toBe(resetAt + 120);
+    });
+
+    it.each(["credential", "relationship", "disposed"])("drops late results after %s changes", async (change) => {
+      let release!: (response: Response) => void;
+      fetchQuota.mockImplementationOnce(() => new Promise<Response>((resolve) => { release = resolve; }));
+      const probe = repo.refreshSharedAccountQuota(id, "sync");
+      await vi.waitFor(() => expect(fetchQuota).toHaveBeenCalledOnce());
+      if (change === "credential") {
+        await repo.updateTokens(id, { ...tokens, accessToken: createJwt({ version: 2 }) });
+      } else if (change === "relationship") {
+        await repo.setAccountCredentialSyncInfo(id, undefined);
+      } else {
+        repo.dispose();
+      }
+      release(usage(resetAt));
+      expect(await probe).toBeUndefined();
+      expect((await repo.getAccount(id))?.quotaSummary).toBeUndefined();
+    });
   });
 
   it("does not retain a missing-expiry subscription error for a Free account", async () => {

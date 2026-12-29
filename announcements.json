@@ -2,13 +2,13 @@
   "version": "1.0",
   "announcements": [
     {
-      "id": "ann-2026-12-24-codex-accounts-0-1-22-l3-remote-ssh",
+      "id": "ann-2026-12-29-codex-accounts-0-1-22-l4-usage",
       "type": "fix",
       "priority": 700,
-      "releaseVersion": "0.1.22-l3",
-      "title": "Remote-SSH follower login",
-      "summary": "Linux Remote-SSH windows now restore the selected follower login.",
-      "content": "Select the follower in the remote Manager and reload the window. The background service renews only the selected login.",
+      "releaseVersion": "0.1.22-l4",
+      "title": "Shared account usage",
+      "summary": "Each device checks the account’s current quota before counting its own usage.",
+      "content": "Update Manager on every device and refresh the account card. Reports from a different cycle are marked separately.",
       "targetVersions": "*",
       "targetLanguages": [
         "*"
@@ -16,13 +16,13 @@
       "showOnce": true,
       "popup": false,
       "pinned": true,
-      "createdAt": "2026-12-24T00:00:00Z",
+      "createdAt": "2026-12-29T00:00:00Z",
       "expiresAt": null,
       "locales": {
         "zh": {
-          "title": "Remote-SSH 从账号登录",
-          "summary": "Linux 远程窗口现在可以恢复已选的从账号登录。",
-          "content": "首次使用时，在远端账号管理器中选择从账号并重载窗口。后台服务只更新当前选中的登录。"
+          "title": "共享账号的本轮用量",
+          "summary": "各台设备分别查询同一账号的配额，单独统计本机用量。",
+          "content": "请在各台设备上更新 Manager，再刷新账号卡片。卡片会提示配额查询失败或周期不一致。"
         }
       }
     }

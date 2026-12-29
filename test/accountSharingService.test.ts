@@ -28,6 +28,7 @@ vi.mock("../src/auth/tokenRefreshCoordinator", () => ({
 }));
 
 import { AccountSharingService } from "../src/sharing/accountSharingService";
+import { followerHome } from "../src/codex/followerHome";
 import { LocalUsageAnalyticsService, scanLocalUsageAndAccountTokenUsage } from "../src/services/localUsageAnalytics";
 import { encryptSharingPayload, type SharingKeyMaterial } from "../src/sharing/crypto";
 import { ACCOUNT_USAGE_PACKAGE_SCHEMA } from "../src/sharing/types";
@@ -471,10 +472,11 @@ describe("AccountSharingService follower usage refresh", () => {
       accountId: "chatgpt-workspace",
       quotaSummary: { hourlyWindowPresent: true, hourlyResetTime: resetAt, hourlyWindowMinutes: 300 }
     } as CodexAccountRecord;
-    const sessionsPath = path.join(directory, "sessions");
+    const onlineRoot = path.join(directory, "online");
+    const sessionsPath = path.join(onlineRoot, "ide-home", "sessions");
     const attributionDirectory = path.join(directory, "attribution");
     const useSessionAttribution = attributionSource === "account-scoped session";
-    await Promise.all([mkdir(sessionsPath), mkdir(attributionDirectory)]);
+    await Promise.all([mkdir(sessionsPath, { recursive: true }), mkdir(attributionDirectory)]);
     const rollout = path.join(sessionsPath, "rollout.jsonl");
     const usageEvent = (totalTokens: number, observedResetAt = resetAt) => ({
       type: "event_msg",
@@ -497,6 +499,10 @@ describe("AccountSharingService follower usage refresh", () => {
       usageEvent(42)
     ].map((value) => JSON.stringify(value)).join("\n") + "\n");
     if (!useSessionAttribution) {
+      // A follower using the common IDE home must own this login interval.
+      await writeFile(path.join(onlineRoot, "ide-usage-windows.json"), JSON.stringify([
+        { at: now - 60_000, profile: path.basename(followerHome(onlineRoot, accountId)) }
+      ]));
       await writeFile(path.join(attributionDirectory, "activity.jsonl"), JSON.stringify({
         v: 1, t: now - 2_000, th: "example-thread", a: accountId
       }) + "\n");
@@ -522,25 +528,28 @@ describe("AccountSharingService follower usage refresh", () => {
       });
       const createDevice = async (name: string, savedToken?: string) => {
         const storage = path.join(directory, name);
+        const localAccount = { ...account };
         const usageAnalytics = new LocalUsageAnalyticsService({
           globalStoragePath: storage,
           sessionsPath,
           usageAttributionDirectory: attributionDirectory,
           now: () => now,
           timeZone: "UTC",
-          listAccounts: async () => [account],
+          listAccounts: async () => [localAccount],
           combinedScanner: useSessionAttribution && process.platform !== "win32"
             ? (input) => scanLocalUsageAndAccountTokenUsage({ ...input, sessionAccounts: [account] })
             : undefined
         });
         const scan = vi.spyOn(usageAnalytics, "refreshAccountTokenUsage");
+        const probe = vi.fn(async () => localAccount as CodexAccountRecord | undefined);
         const service = new AccountSharingService({
           globalStorageUri: { fsPath: storage },
           globalState: { get: vi.fn(), update: vi.fn() },
           secrets: { delete: vi.fn() }
         } as never, {
           listAccounts: vi.fn(async () => []),
-          getAccount: vi.fn(async () => account),
+          getAccount: vi.fn(async () => localAccount),
+          refreshSharedAccountQuota: probe,
           exportSharedAccounts: vi.fn(async () => []),
           onDidChangeAccounts: vi.fn(() => ({ dispose: vi.fn() }))
         } as never, vi.fn(), {
@@ -567,7 +576,7 @@ describe("AccountSharingService follower usage refresh", () => {
         };
         runtime.relayToken = mailboxToken;
         runtime.relayRegistrationValidatedAt = now;
-        return { service, profile, runtime, mailboxToken, scan };
+        return { service, profile, runtime, mailboxToken, scan, probe, localAccount };
       };
       const primary = await createDevice("primary");
       const otherPrimaryWindow = await createDevice("primary", primary.mailboxToken);
@@ -582,6 +591,9 @@ describe("AccountSharingService follower usage refresh", () => {
         primary.runtime.state.peers.push({ ...device.profile, relationship: "trusted", addedAt: now });
         device.runtime.state.peers.push({ ...primary.profile, relationship: "trusted", addedAt: now });
         const syncId = device === online ? "usage-sync-online" : "usage-sync-offline";
+        device.localAccount.credentialSync = {
+          syncId, role: "follower", peerUserId: primary.profile.userId, since: now - 60_000
+        };
         await relay.createCredentialSync(primary.profile.userId, {
           syncId, recipientUserId: device.profile.userId, version: 1, eventId: "credential-event-1234",
           envelope: { ciphertext: "fixture-credential-envelope" }
@@ -604,6 +616,8 @@ describe("AccountSharingService follower usage refresh", () => {
       await Promise.all(online.runtime.accountUsageResponseInFlight.values());
       await Promise.all(online.runtime.accountUsagePublishInFlight.values());
       expect(online.scan).toHaveBeenCalledOnce();
+      expect(online.probe).toHaveBeenCalledWith(accountId, "usage-sync-online");
+      expect(online.probe.mock.invocationCallOrder[0]).toBeLessThan(online.scan.mock.invocationCallOrder[0]!);
       otherFollowerWindow.runtime.processIncomingAccountUsageRequests(capturedRequests);
       await Promise.all(otherFollowerWindow.runtime.accountUsageResponseInFlight.values());
       expect(otherFollowerWindow.scan).not.toHaveBeenCalled();
@@ -729,6 +743,12 @@ describe("AccountSharingService follower usage refresh", () => {
         calculatedAt: emptyCalculatedAt,
         nextRefreshAt: emptyCalculatedAt + 900_000,
         windowsByAccount: {},
+        exactByAccount: {
+          [accountId]: {
+            window: "hourly", startAt: resetAt - 300 * 60, resetAt, eventCount: 0, lastObservedAt: 0,
+            inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0, byModel: []
+          }
+        },
         lifetimeWindowsByAccount: {},
         lifetimeByAccount: {}
       });
@@ -739,7 +759,7 @@ describe("AccountSharingService follower usage refresh", () => {
         {
           syncId: "usage-sync-online",
           calculatedAt: emptyCalculatedAt,
-          tokenUsage: { status: "waiting", totalTokens: 0 }
+          tokenUsage: { status: "tracking", totalTokens: 0 }
         },
         { syncId: "usage-sync-offline" }
       ]);
@@ -920,6 +940,7 @@ describe("AccountSharingService multi-device credential sync", () => {
     const directory = await mkdtemp(path.join(tmpdir(), "codex-sharing-usage-async-"));
     directories.push(directory);
     const repo = {
+      refreshSharedAccountQuota: vi.fn(async () => undefined),
       listAccounts: vi.fn(async () => []),
       onDidChangeAccounts: vi.fn(() => ({ dispose: vi.fn() }))
     };

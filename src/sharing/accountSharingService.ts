@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { accountUsageInterval } from "../domain/accountUsageInterval";
+import { runWithConcurrencyLimit } from "../utils/concurrency";
 import type { DashboardLanguage } from "../localization/languages";
 import type {
   DashboardAccountUsageSourceViewModel,
@@ -102,6 +104,11 @@ const CREDENTIAL_SYNC_RETRY_MAX_MS = 5 * 60 * 1_000;
 
 type SwitchAway = (accountId: string) => Promise<boolean>;
 
+type FollowerUsageSnapshot = AccountTokenUsageSnapshot & {
+  /** Probe failures apply only to this report, never to the persisted token history. */
+  unavailableQuota?: ReadonlySet<string>;
+};
+
 export type SharingServiceOptions = {
   editor?: SharingEditor;
   ownsSharingLease?: () => boolean;
@@ -158,9 +165,11 @@ export class AccountSharingService implements vscode.Disposable {
   private readonly accountUsageRefreshResponses = new Map<string, { body: string; expiresAt: number }>();
   private readonly accountUsagePublishedRevisions = new Map<string, { revision: number; publishedAt: number }>();
   private readonly accountUsagePublishInFlight = new Map<string, Promise<void>>();
-  private accountUsageScanInFlight: Promise<AccountTokenUsageSnapshot> | undefined;
+  private accountUsageScanInFlight: Promise<FollowerUsageSnapshot> | undefined;
+  private primaryQuotaRefresh: Promise<void> | undefined;
+  private nextPrimaryQuotaCheck = 0;
   private lastDirectScanAttempt: number | undefined;
-  private relayFollowerUsageScan: { startedAt: number; snapshot: Promise<AccountTokenUsageSnapshot> } | undefined;
+  private relayFollowerUsageScan: { startedAt: number; snapshot: Promise<FollowerUsageSnapshot> } | undefined;
   private readonly accountUsageResponseInFlight = new Map<string, Promise<void>>();
   private readonly accountUsageAckInFlight = new Map<string, Promise<void>>();
   private accountUsageStateWriteInFlight: Promise<void> = Promise.resolve();
@@ -299,7 +308,7 @@ export class AccountSharingService implements vscode.Disposable {
     this.relaySshFallback?.dispose();
     await this.pollInFlight;
     await Promise.allSettled([
-      this.stateWrite, this.accountUsageStateWriteInFlight,
+      this.stateWrite, this.accountUsageStateWriteInFlight, this.primaryQuotaRefresh,
       ...this.accountUsagePublishInFlight.values(),
       ...this.accountUsageResponseInFlight.values(),
       ...this.accountUsageAckInFlight.values()
@@ -1320,6 +1329,7 @@ export class AccountSharingService implements vscode.Disposable {
 
   private async pollInternal(): Promise<void> {
     await this.reloadUsageView();
+    this.schedulePrimaryQuotaCheck();
     await this.options.direct?.poll();
     if (!(await this.ensureRelayRegistration())) {
       return;
@@ -1371,7 +1381,6 @@ export class AccountSharingService implements vscode.Disposable {
       }
       throw error;
     }
-    this.processIncomingAccountUsageRequests(incoming.usageRequests ?? []);
     if (await this.processIncomingAccountUsageUpdates(incoming.usageUpdates ?? [])) {
       this.onChanged();
     }
@@ -1471,6 +1480,8 @@ export class AccountSharingService implements vscode.Disposable {
       changed = true;
     }
 
+    // Apply logins delivered in this poll before probing the corresponding workspace.
+    this.processIncomingAccountUsageRequests(incoming.usageRequests ?? []);
     for (const pending of this.activeCredentialSyncs().filter(
       (sync) => sync.role === "primary" && sync.state === "pending"
     )) {
@@ -1558,8 +1569,8 @@ export class AccountSharingService implements vscode.Disposable {
       (latest, request) => (request.refresh ? Math.max(latest, request.expiresAt) : latest),
       now
     );
-    let freshUsage: Promise<AccountTokenUsageSnapshot> | undefined;
-    const refreshUsage = (): Promise<AccountTokenUsageSnapshot> =>
+    let freshUsage: Promise<FollowerUsageSnapshot> | undefined;
+    const refreshUsage = (): Promise<FollowerUsageSnapshot> =>
       (freshUsage ??= this.refreshFollowerAccountUsage(Math.max(0, refreshDeadline - this.now())));
     for (const request of requests) {
       const sync = followerSyncs.find((candidate) => candidate.syncId === request.syncId);
@@ -1600,7 +1611,7 @@ export class AccountSharingService implements vscode.Disposable {
     request: AccountUsageReadRequest,
     sync: CredentialSyncRecord,
     peer: SharingPeer,
-    refreshUsage: () => Promise<AccountTokenUsageSnapshot>
+    refreshUsage: () => Promise<FollowerUsageSnapshot>
   ): Promise<void> {
     let body = this.accountUsageRefreshResponses.get(request.id)?.body;
     if (!body) {
@@ -1881,8 +1892,51 @@ export class AccountSharingService implements vscode.Disposable {
     return true;
   }
 
-  private refreshFollowerAccountUsage(waitForLeaseMs: number): Promise<AccountTokenUsageSnapshot> {
-    return (this.accountUsageScanInFlight ??= this.usageAnalytics.refreshAccountTokenUsage(waitForLeaseMs)
+  private schedulePrimaryQuotaCheck(): void {
+    if (this.disposed || this.primaryQuotaRefresh || this.now() < this.nextPrimaryQuotaCheck) return;
+    const syncs = this.activeCredentialSyncs().filter((sync) => sync.role === "primary" && sync.state === "active");
+    if (!syncs.length) return;
+    this.nextPrimaryQuotaCheck = this.now() + 60_000;
+    this.primaryQuotaRefresh = this.repo.listAccounts().then(async (accounts) => {
+      const targets = accounts.filter((account) => {
+        const local = account.credentialSync;
+        if (local?.role !== "primary" ||
+            !syncs.some((sync) => sync.syncId === local.syncId && sync.accountIds.includes(account.id))) return false;
+        return !accountUsageInterval(account, this.now()) ||
+          this.now() - (account.lastQuotaAt ?? 0) >= RELAY_FOLLOWER_USAGE_SCAN_INTERVAL_MS;
+      });
+      await runWithConcurrencyLimit(targets, 3, async (account) => {
+        if (this.disposed || this.options.ownsSharingLease?.() === false) return;
+        await this.repo.refreshSharedAccountQuota(account.id, account.credentialSync!.syncId, "primary")
+          .catch(() => undefined);
+        if (!this.disposed) this.onChanged();
+      });
+    }).catch(() => {
+      // A transient directory read must not stop the next sharing poll.
+    }).finally(() => { this.primaryQuotaRefresh = undefined; });
+  }
+
+  private async scanFollowerUsage(waitForLeaseMs: number): Promise<FollowerUsageSnapshot> {
+    const deadline = this.now() + waitForLeaseMs;
+    const unavailableQuota = new Set<string>();
+    const targets = this.activeCredentialSyncs()
+      .filter((sync) => sync.role === "follower" && sync.state === "active" && !sync.pendingStop)
+      .flatMap((sync) => sync.accountIds.map((id) => ({ id, syncId: sync.syncId })));
+    await runWithConcurrencyLimit(targets, 4, async ({ id, syncId }) => {
+      if (this.disposed || this.options.ownsSharingLease?.() === false || this.now() >= deadline) {
+        unavailableQuota.add(id);
+        return;
+      }
+      const account = await this.repo.refreshSharedAccountQuota(id, syncId).catch(() => undefined);
+      if (!account) unavailableQuota.add(id);
+    });
+    if (this.disposed || this.options.ownsSharingLease?.() === false) throw new Error("Sharing stopped");
+    const snapshot = await this.usageAnalytics.refreshAccountTokenUsage(Math.max(0, deadline - this.now()));
+    return { ...snapshot, unavailableQuota };
+  }
+
+  private refreshFollowerAccountUsage(waitForLeaseMs: number): Promise<FollowerUsageSnapshot> {
+    return (this.accountUsageScanInFlight ??= this.scanFollowerUsage(waitForLeaseMs)
       .then((snapshot) => {
         if (!this.disposed) {
           this.onChanged();
@@ -1894,7 +1948,7 @@ export class AccountSharingService implements vscode.Disposable {
       }));
   }
 
-  private getRelayFollowerUsageSnapshot(): Promise<AccountTokenUsageSnapshot> {
+  private getRelayFollowerUsageSnapshot(): Promise<FollowerUsageSnapshot> {
     const now = this.now();
     if (
       !this.relayFollowerUsageScan ||
@@ -1914,31 +1968,37 @@ export class AccountSharingService implements vscode.Disposable {
 
   private async directFollowerUsageSnapshot(
     syncs: readonly CredentialSyncRecord[]
-  ): Promise<AccountTokenUsageSnapshot | undefined> {
+  ): Promise<FollowerUsageSnapshot | undefined> {
     const cached = await readCachedAccountTokenUsage(getPrivateStatePaths(this.context).root);
+    const now = this.now();
+    const accounts = new Map((await this.repo.listAccounts()).map((account) => [account.id, account]));
     if (
       cached?.calculatedAt &&
-      this.now() - cached.calculatedAt < this.getDirectAccountUsageSyncIntervalMs() &&
+      now - cached.calculatedAt < this.getDirectAccountUsageSyncIntervalMs() &&
       syncs.every((sync) =>
-        sync.accountIds.every(
-          (id) => (cached.windowsByAccount[id]?.length ?? 0) > 0 || cached.lifetimeByAccount?.[id] !== undefined
-        )
+        sync.accountIds.every((id) => {
+          const account = accounts.get(id);
+          return account?.credentialSync?.syncId === sync.syncId &&
+            now - (account.lastQuotaAt ?? 0) < RELAY_FOLLOWER_USAGE_SCAN_INTERVAL_MS &&
+            resolveAccountTokenUsage(account, cached, now)?.status === "tracking";
+        })
       )
     ) {
       return cached;
     }
-    const now = this.now();
     if (this.lastDirectScanAttempt !== undefined && now - this.lastDirectScanAttempt < 30_000) {
+      // Another window may have saved new lifetime totals since our scan.
+      // Only the exact interval can supply a current total in buildAccountUsagePackage.
       return cached;
     }
     this.lastDirectScanAttempt = now;
     // Direct peers may have no dashboard open to populate the usage cache.
-    // Reuse the scan lease and keep the last good revision if scanning fails.
+    // Leave the previous revision intact on the receiver if scanning fails.
     try {
       return await this.refreshFollowerAccountUsage(ACCOUNT_USAGE_REFRESH_WAIT_MS);
     } catch (error) {
       console.warn("[codexAccounts] direct usage scan deferred", error);
-      return cached;
+      return undefined;
     }
   }
 
@@ -1977,7 +2037,7 @@ export class AccountSharingService implements vscode.Disposable {
 
   private async publishFollowerAccountUsageUpdate(
     syncId: string,
-    pendingSnapshot: Promise<AccountTokenUsageSnapshot | undefined>
+    pendingSnapshot: Promise<FollowerUsageSnapshot | undefined>
   ): Promise<void> {
     const snapshot = await pendingSnapshot;
     if (
@@ -2005,7 +2065,8 @@ export class AccountSharingService implements vscode.Disposable {
       this.options.direct &&
       !previous &&
       !sync.accountIds.some(
-        (id) => (snapshot.windowsByAccount[id]?.length ?? 0) > 0 || snapshot.lifetimeByAccount?.[id] !== undefined
+        (id) => snapshot.exactByAccount?.[id] !== undefined || (snapshot.windowsByAccount[id]?.length ?? 0) > 0 ||
+          snapshot.lifetimeByAccount?.[id] !== undefined
       )
     ) {
       return;
@@ -2066,18 +2127,22 @@ export class AccountSharingService implements vscode.Disposable {
   private async buildAccountUsagePackage(
     sync: CredentialSyncRecord,
     requestId?: string,
-    snapshot?: AccountTokenUsageSnapshot
+    snapshot?: FollowerUsageSnapshot
   ): Promise<AccountUsagePackage> {
     snapshot ??= await readCachedAccountTokenUsage(getPrivateStatePaths(this.context).root);
     const accounts = await Promise.all(
       sync.accountIds.map(async (accountId) => {
         const account = await this.repo.getAccount(accountId).catch(() => undefined);
-        if (!account) {
+        const binding = account?.credentialSync;
+        if (!account || binding?.role !== "follower" || binding.syncId !== sync.syncId ||
+            binding.peerUserId !== sync.peerUserId) {
           return { accountId };
         }
+        const unavailable = binding.quotaCheckFailed || snapshot?.unavailableQuota?.has(accountId);
         return {
           accountId,
-          tokenUsage: resolveAccountTokenUsage(account, snapshot),
+          ...(unavailable && { quotaUnavailable: true }),
+          tokenUsage: unavailable ? undefined : resolveAccountTokenUsage(account, snapshot, this.now()),
           lifetimeTokenUsage: resolveAccountLifetimeTokenUsage(account, snapshot)
         };
       })
@@ -2237,7 +2302,8 @@ export class AccountSharingService implements vscode.Disposable {
           refreshStatus,
           refreshExpiresAt,
           stale: source?.calculatedAt === undefined || now - source.calculatedAt > 30 * 60 * 1_000,
-          windowStartedAt: start === undefined ? undefined : start * 1000,
+          windowStartedAt: usage?.startAt != null ? usage.startAt * 1000 : start === undefined ? undefined : start * 1000,
+          quotaUnavailable: account?.quotaUnavailable,
           tokenUsage: account?.tokenUsage,
           lifetimeTokenUsage: resolveReceivedAccountLifetimeUsage(source, accountId, account)
         };
@@ -4023,6 +4089,7 @@ function isAccountUsagePackageEntry(value: unknown): value is AccountUsagePackag
   return (
     typeof entry.accountId === "string" &&
     entry.accountId.trim().length > 0 &&
+    (entry.quotaUnavailable === undefined || typeof entry.quotaUnavailable === "boolean") &&
     (entry.tokenUsage === undefined || isAccountUsageWindow(entry.tokenUsage)) &&
     (entry.lifetimeTokenUsage === undefined || isAccountUsageLifetime(entry.lifetimeTokenUsage))
   );
@@ -4038,6 +4105,7 @@ function isAccountUsageWindow(value: unknown): boolean {
     (usage.window === "hourly" || usage.window === "weekly") &&
     typeof usage.resetAt === "number" &&
     Number.isFinite(usage.resetAt) &&
+    (usage.startAt === undefined || (Number.isFinite(usage.startAt) && usage.startAt > 0 && usage.startAt < usage.resetAt)) &&
     Array.isArray(usage.byModel) &&
     usage.byModel.every(isUsageModel) &&
     isUsageTotals(usage)

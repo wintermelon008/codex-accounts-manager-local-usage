@@ -1,13 +1,23 @@
 import type { CodexAccountRecord } from "../../core/types";
+import { accountUsageInterval } from "../../domain/accountUsageInterval";
 import type { DashboardAccountViewModel } from "../../domain/dashboard/types";
-import { findAccountTokenUsageWindow, type AccountTokenUsageSnapshot } from "../../services/localUsageAnalytics";
+import { currentIntervalUsage, findAccountTokenUsageWindow, type AccountTokenUsageSnapshot } from "../../services/localUsageAnalytics";
 
 export function resolveAccountTokenUsage(
   account: CodexAccountRecord,
-  snapshot: AccountTokenUsageSnapshot | undefined
+  snapshot: AccountTokenUsageSnapshot | undefined,
+  nowMs = Date.now()
 ): DashboardAccountViewModel["tokenUsage"] {
   if (!snapshot) {
     return undefined;
+  }
+
+  if (account.credentialSync) {
+    const current = accountUsageInterval(account, nowMs);
+    if (!current) return undefined;
+    // Never re-label a retained aggregate when quota rolled over between scans.
+    const usage = currentIntervalUsage(snapshot, account.id, current);
+    return usage ? { ...usage, calculatedAt: snapshot.calculatedAt, status: "tracking" } : undefined;
   }
 
   const quota = account.quotaSummary;

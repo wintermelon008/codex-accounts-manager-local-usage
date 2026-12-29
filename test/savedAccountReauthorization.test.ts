@@ -148,7 +148,7 @@ describe("saved account reauthorization key", () => {
     }
   });
 
-  it("renders primary and follower usage as separate card rows", () => {
+  it("keeps device totals separate and never labels an expired device report as current", () => {
     const { tree } = renderCard("healthy", {
       credentialSyncRole: "primary",
       metrics: [{ key: "hourly", visible: true, label: "5h", windowMinutes: 300 }],
@@ -187,13 +187,14 @@ describe("saved account reauthorization key", () => {
           }
         }
       ]
-    });
+    }, false, { now: new Date(2026, 11, 17, 18, 30).getTime() });
 
     const text = collectText(tree);
     expect(text).toContain("主设备（本机）");
     expect(text).toContain("U280");
     expect(text).toContain("本轮开始 12/17 16:08");
-    expect(text).toContain("本轮开始 12/16 14:10");
+    expect(text).not.toContain("本轮开始 12/16 14:10");
+    expect(text).toContain("周期不一致");
     expect(text).toContain("最后刷新 12/16 18:13");
     expect(text).not.toContain("2026");
     expect(text).not.toContain("本轮窗口 Token: 180");

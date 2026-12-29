@@ -60,6 +60,21 @@ describe("readCachedAccountTokenUsage", () => {
       lifetimeByAccount: { "account-cached": expect.objectContaining({ totalTokens: 42 }) }
     });
   });
+
+  it("drops an invalid quota interval without losing the existing lifetime cache", async () => {
+    const root = await createTempDirectory();
+    const window = buildTestAccountUsageWindow(NOW / 1_000, 42, NOW);
+    await writeFile(path.join(root, ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME), JSON.stringify({
+      schemaVersion: 5,
+      snapshot: {
+        status: "ready", isRefreshing: false, calculatedAt: NOW, windowsByAccount: { account: [window] },
+        exactByAccount: { account: { ...window, startAt: window.resetAt - 18_000 } }
+      }
+    }));
+    const cached = await readCachedAccountTokenUsage(root);
+    expect(cached?.exactByAccount).toBeUndefined();
+    expect(cached?.lifetimeByAccount?.["account"]?.totalTokens).toBe(42);
+  });
 });
 
 describe("scanLocalUsageSessions", () => {
@@ -1308,6 +1323,85 @@ describe("scanLocalUsageSessions", () => {
 });
 
 describe("LocalUsageAnalyticsService", () => {
+  it("does not keep an expired quota window open through the scan time", () => {
+    const resetAt = NOW / 1_000 - 19 * 86_400;
+    const observed = { ...buildTestAccountUsageWindow(resetAt, 99, NOW), window: "weekly" as const };
+    const snapshot: AccountTokenUsageSnapshot = {
+      status: "ready", isRefreshing: false, calculatedAt: NOW, windowsByAccount: { account: [observed] }
+    };
+    expect(findAccountTokenUsageWindow(snapshot, "account", "weekly", resetAt, 10_080)).toBeUndefined();
+    expect(findAccountTokenUsageWindow(snapshot, "account", "weekly", resetAt)).toBeUndefined();
+    observed.lastObservedAt = resetAt * 1_000 - 1;
+    snapshot.calculatedAt = resetAt * 1_000;
+    expect(findAccountTokenUsageWindow(snapshot, "account", "weekly", resetAt, 10_080)).toBeUndefined();
+    snapshot.calculatedAt -= 1;
+    expect(findAccountTokenUsageWindow(snapshot, "account", "weekly", resetAt, 10_080)?.totalTokens).toBe(99);
+  });
+
+  it("counts each event once across a quota reset even with missing or conflicting rate limits", async () => {
+    const root = await createTempDirectory();
+    const sessionsPath = path.join(root, "sessions");
+    const usageAttributionDirectory = path.join(root, "attribution");
+    const resetAt = NOW / 1_000 - 60;
+    const startAt = resetAt - 604_800;
+    let now = resetAt * 1_000 - 1;
+    const interval = { window: "weekly" as const, startAt, resetAt };
+    const limits = {
+      primary: { resets_at: resetAt - 18_000, window_minutes: 300 },
+      secondary: { resets_at: resetAt - 604_800, window_minutes: 10_080 }
+    };
+    const event = (at: number, n: number, rateLimits?: unknown) =>
+      cumulativeTokenCountEvent(new Date(at).toISOString(), testTotals(n), undefined, rateLimits);
+    await writeSession(sessionsPath, "mixed.jsonl", [
+      { type: "session_meta", payload: { id: "mixed" } },
+      { type: "turn_context", payload: { model: "model-a" } },
+      event(startAt * 1_000 - 1, 100, limits),
+      event(startAt * 1_000, 110, limits),
+      { type: "turn_context", payload: { model: "model-b" } },
+      event(resetAt * 1_000 - 1, 130),
+      event(resetAt * 1_000, 170, limits),
+      event(NOW, 250),
+      event(NOW + 1, 410)
+    ]);
+    await writeUsageAttribution(usageAttributionDirectory, [{ v: 1, t: startAt * 1_000 - 10, th: "mixed", a: "a" }]);
+    const quotaSummary = {
+      hourlyPercentage: 100, weeklyPercentage: 80, codeReviewPercentage: 100,
+      weeklyWindowPresent: true, weeklyResetTime: resetAt, weeklyWindowMinutes: 10_080
+    };
+    let currentQuota: typeof quotaSummary | undefined = quotaSummary;
+    const service = new LocalUsageAnalyticsService({
+      globalStoragePath: root, sessionsPath, usageAttributionDirectory, now: () => now, timeZone: TIME_ZONE,
+      listAccounts: async () => ["a", "b"].map((id) => ({
+        id, quotaSummary: id === "a" ? currentQuota : quotaSummary,
+        credentialSync: { role: "primary" as const, syncId: id, peerUserId: "peer", since: 1 }
+      }))
+    });
+    const usage = await service.refreshAccountTokenUsage(1_000);
+    expect(usage.exactByAccount).toMatchObject({
+      a: {
+        ...interval, eventCount: 2, totalTokens: 30, lastObservedAt: resetAt * 1_000 - 1,
+        byModel: [{ model: "model-b", totalTokens: 20 }, { model: "model-a", totalTokens: 10 }]
+      },
+      b: { ...interval, totalTokens: 0, eventCount: 0, lastObservedAt: 0 }
+    });
+    expect((await readCachedAccountTokenUsage(root))?.exactByAccount).toEqual(usage.exactByAccount);
+    now = resetAt * 1_000;
+    expect((await service.refreshAccountTokenUsage(1_000)).exactByAccount).toBeUndefined();
+    now = NOW;
+    currentQuota = { ...quotaSummary, weeklyResetTime: resetAt + 604_800 };
+    const next = await service.refreshAccountTokenUsage(1_000);
+    expect(next.exactByAccount?.["a"]).toMatchObject({
+      startAt: resetAt, resetAt: resetAt + 604_800, eventCount: 2, totalTokens: 120, lastObservedAt: NOW
+    });
+    expect(next.exactByAccount?.["b"]).toBeUndefined();
+    currentQuota = undefined;
+    const ordinary = await service.refreshAccountTokenUsage(1_000);
+    expect(ordinary.exactByAccount).toBeUndefined();
+    expect(ordinary.windowsByAccount).toEqual(next.windowsByAccount);
+    expect(ordinary.lifetimeByAccount).toEqual(next.lifetimeByAccount);
+    expect(ordinary.lifetimeByAccount?.["a"]?.totalTokens).toBe(150);
+  });
+
   it("uses both native scope identifiers and gives the runtime journal precedence", async () => {
     const root = await createTempDirectory();
     const sessionsPath = path.join(root, "sessions");
@@ -1367,6 +1461,48 @@ describe("LocalUsageAnalyticsService", () => {
     });
   });
 
+  it("derives distinct intervals for shared accounts only and counts older events during a short scan", async () => {
+    const root = await createTempDirectory();
+    const resetAt = NOW / 1_000 + 300;
+    const quotaSummary = {
+      hourlyWindowPresent: true, hourlyPercentage: 100, hourlyResetTime: resetAt, hourlyWindowMinutes: 300,
+      weeklyPercentage: 80, codeReviewPercentage: 100
+    };
+    const at = NOW - 6 * 86_400_000;
+    const early = await writeSession(path.join(followerHome(root, "follower"), "sessions"), "early.jsonl", [
+      { type: "session_meta", payload: { id: "early" } },
+      cumulativeTokenCountEvent(new Date(at).toISOString(), testTotals(75))
+    ]);
+    await utimes(early, at / 1_000, at / 1_000);
+    const service = new LocalUsageAnalyticsService({
+      globalStoragePath: root,
+      sessionsPath: path.join(root, "sessions"),
+      listAccounts: async () => [
+        {
+          id: "primary", quotaSummary,
+          credentialSync: { role: "primary", syncId: "first", peerUserId: "peer", since: 1 }
+        },
+        {
+          id: "follower",
+          quotaSummary: {
+            ...quotaSummary, hourlyWindowPresent: false,
+            weeklyWindowPresent: true, weeklyWindowMinutes: 10_080, weeklyResetTime: resetAt
+          },
+          credentialSync: { role: "follower", syncId: "second", peerUserId: "peer", since: 1 }
+        },
+        { id: "personal", quotaSummary }
+      ],
+      now: () => NOW, timeZone: TIME_ZONE, backgroundRefreshEnabled: false
+    });
+    await service.refreshNow();
+    const ordinary = (await service.getSnapshots()).accountTokenUsage;
+    const empty = { window: "hourly", startAt: resetAt - 18_000, resetAt, totalTokens: 0 };
+    const weekly = { window: "weekly", startAt: resetAt - 604_800, resetAt, totalTokens: 75, eventCount: 1 };
+    expect(ordinary.exactByAccount).toMatchObject({ primary: empty, follower: weekly });
+    expect(ordinary.exactByAccount?.["personal"]).toBeUndefined();
+    expect((await service.refreshAccountTokenUsage(1_000)).exactByAccount).toEqual(ordinary.exactByAccount);
+  });
+
   it("limits a peer request to recent usage and retains the cache if its scan fails", async () => {
     const root = await createTempDirectory();
     let now = NOW;
@@ -1402,6 +1538,68 @@ describe("LocalUsageAnalyticsService", () => {
     scanner.mockRejectedValueOnce(new Error("Scan failed"));
     await expect(service.refreshAccountTokenUsage(1_000)).rejects.toThrow("Scan failed");
     await expect(readCachedAccountTokenUsage(root)).resolves.toMatchObject({ calculatedAt: NOW });
+  });
+
+  it("rebuilds old shared caches and follows a reset while the local dashboard is still warm", async () => {
+    const root = await createTempDirectory();
+    let now = NOW;
+    const settings = {
+      globalStoragePath: root,
+      sessionsPath: path.join(root, "sessions"),
+      timeZone: TIME_ZONE,
+      now: () => now,
+      backgroundRefreshEnabled: false
+    };
+    await writeSession(settings.sessionsPath, "warm.jsonl", [tokenCountEvent(new Date(now).toISOString(), 42)]);
+    await new LocalUsageAnalyticsService(settings).refreshNow();
+    const quotaSummary = {
+      hourlyWindowPresent: true, hourlyPercentage: 100, hourlyResetTime: now / 1_000 + 1,
+      hourlyWindowMinutes: 300, weeklyPercentage: 100, codeReviewPercentage: 100
+    };
+    const listAccounts = async () => [{
+      id: "a", quotaSummary, credentialSync: { role: "primary" as const, syncId: "a", peerUserId: "peer", since: 1 }
+    }];
+    const combinedScanner = vi.fn(scanLocalUsageAndAccountTokenUsage);
+    now += 1;
+    await new LocalUsageAnalyticsService({ ...settings, listAccounts, combinedScanner }).getSnapshots();
+    expect(combinedScanner).not.toHaveBeenCalled();
+    const dashboard = new LocalUsageAnalyticsService({
+      ...settings, listAccounts, combinedScanner, rebuildLegacyCache: true
+    });
+    const upgrade = waitForRefresh();
+    const initial = await dashboard.getSnapshots(upgrade.resolve);
+    expect(initial.localUsage.total.totalTokens).toBe(42);
+    expect(initial.accountTokenUsage.hourlyActivityByAccount).toBeDefined();
+    expect(initial.accountTokenUsage.exactByAccount).toBeUndefined();
+    await upgrade.promise;
+    expect((await dashboard.getSnapshots()).accountTokenUsage.exactByAccount?.["a"]?.resetAt)
+      .toBe(quotaSummary.hourlyResetTime);
+    expect(combinedScanner).toHaveBeenCalledOnce();
+
+    now = quotaSummary.hourlyResetTime * 1_000;
+    await dashboard.getSnapshots();
+    expect(combinedScanner).toHaveBeenCalledOnce();
+    quotaSummary.hourlyResetTime += 18_000;
+    const rolled = waitForRefresh();
+    await dashboard.getSnapshots(rolled.resolve);
+    await rolled.promise;
+    expect((await dashboard.getSnapshots()).accountTokenUsage.exactByAccount?.["a"]?.startAt).toBe(now / 1_000);
+    expect(combinedScanner).toHaveBeenCalledTimes(2);
+
+    now += 18_000_000;
+    quotaSummary.hourlyResetTime += 18_000;
+    combinedScanner.mockRejectedValueOnce(new Error("temporarily unavailable"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const failed = waitForRefresh();
+    await dashboard.getSnapshots(failed.resolve);
+    await failed.promise;
+    await dashboard.getSnapshots();
+    expect(combinedScanner).toHaveBeenCalledTimes(3);
+    now += 30_000;
+    const retry = waitForRefresh();
+    await dashboard.getSnapshots(retry.resolve);
+    await retry.promise;
+    expect(combinedScanner).toHaveBeenCalledTimes(4);
   });
 
   it("retains lifetime account usage across refreshes without double counting a window", async () => {
@@ -2081,6 +2279,9 @@ it("charges continued shared turns to the login at that time and ignores synchro
       sessionsPath: path.join(home, "sessions"),
       profileRoot: root,
       usageAttributionDirectory: path.join(root, "usage"),
+      intervals: new Map(["a", "b"].map((id) => [id, {
+        window: "hourly" as const, startAt: NOW / 1_000 - 3, resetAt: NOW / 1_000 + 17_997
+      }])),
       followerProfiles: new Map([
         ["a", a],
         ["b", b]
@@ -2100,6 +2301,7 @@ it("charges continued shared turns to the login at that time and ignores synchro
     expect(result.localUsage.eventCount).toBe(3);
     expect(result.accountTokenUsage.windowsByAccount["a"]?.[0]?.totalTokens).toBe(10);
     expect(result.accountTokenUsage.windowsByAccount["b"]?.[0]?.totalTokens).toBe(50);
+    expect(result.accountTokenUsage.exactByAccount).toMatchObject({ a: { totalTokens: 10 }, b: { totalTokens: 50 } });
   }
 });
 

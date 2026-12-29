@@ -42,13 +42,19 @@ interface QuotaCacheEntry {
   summary: CodexQuotaSummary;
   /** 缓存时间戳 */
   timestamp: number;
+  scope?: string;
+}
+
+function sharedQuotaScope(account: CodexAccountRecord): string | undefined {
+  const sync = account.credentialSync;
+  return sync && JSON.stringify([sync.role, sync.syncId, account.accountId]);
 }
 
 /** 内存缓存 */
 const quotaCache = new Map<string, QuotaCacheEntry>();
 
 /** 同账号并发刷新复用 */
-const inflightQuotaRefreshes = new Map<string, Promise<QuotaRefreshResult>>();
+const inflightQuotaRefreshes = new Map<string, { scope?: string; result: Promise<QuotaRefreshResult> }>();
 
 /** 账号缓存失效代次 */
 const quotaCacheGenerations = new Map<string, number>();
@@ -89,10 +95,13 @@ export async function refreshQuota(
   }
   pruneQuotaCache();
   const generation = getQuotaCacheGeneration(account.id);
+  const scope = sharedQuotaScope(account);
   if (!forceRefresh) {
     const cached = quotaCache.get(account.id);
     if (cached) {
-      if (Date.now() - cached.timestamp < QUOTA_CACHE_TTL_MS) {
+      const expired = scope && [cached.summary.hourlyResetTime, cached.summary.weeklyResetTime]
+        .some((resetAt) => resetAt != null && resetAt * 1000 <= Date.now());
+      if (!expired && cached.scope === scope && Date.now() - cached.timestamp < QUOTA_CACHE_TTL_MS) {
         return { quota: cached.summary };
       }
       quotaCache.delete(account.id);
@@ -100,8 +109,8 @@ export async function refreshQuota(
   }
 
   const inflight = inflightQuotaRefreshes.get(account.id);
-  if (inflight) {
-    return inflight;
+  if (inflight && inflight.scope === scope) {
+    return inflight.result;
   }
 
   const refreshTask = (async (): Promise<QuotaRefreshResult> => {
@@ -127,10 +136,16 @@ export async function refreshQuota(
       }
     }
 
-    const accountId = account.accountId ?? extractClaims(effectiveTokens.idToken, effectiveTokens.accessToken).accountId;
+    const accountId = account.accountId ?? (account.credentialSync ? effectiveTokens.accountId : undefined)
+      ?? extractClaims(effectiveTokens.idToken, effectiveTokens.accessToken).accountId;
+    if (account.credentialSync && (
+      !accountId?.trim() || (effectiveTokens.accountId && effectiveTokens.accountId !== accountId)
+    )) {
+      return { error: buildError("Shared account workspace unavailable") };
+    }
     const primary = await requestQuotaUsage(effectiveTokens.accessToken, accountId);
     const usageResult =
-      accountId && !primary.ok && shouldRetryWithoutWorkspace(primary.status, primary.raw)
+      accountId && !account.credentialSync && !primary.ok && shouldRetryWithoutWorkspace(primary.status, primary.raw)
         ? await (async () => {
             logNetworkEvent("quota.retry-without-workspace", {
               accountId,
@@ -161,10 +176,7 @@ export async function refreshQuota(
     const quotaSummary = parseUsage(usage);
 
     if (generation === getQuotaCacheGeneration(account.id)) {
-      quotaCache.set(account.id, {
-        summary: quotaSummary,
-        timestamp: Date.now()
-      });
+      cacheQuotaSummary(account, quotaSummary);
     }
 
     return {
@@ -181,17 +193,32 @@ export async function refreshQuota(
     generation === getQuotaCacheGeneration(account.id) ? result : { ...result, stale: true }
   );
 
-  inflightQuotaRefreshes.set(account.id, guardedRefreshTask);
+  inflightQuotaRefreshes.set(account.id, { scope, result: guardedRefreshTask });
   try {
     return await guardedRefreshTask;
   } finally {
-    if (inflightQuotaRefreshes.get(account.id) === guardedRefreshTask) {
+    if (inflightQuotaRefreshes.get(account.id)?.result === guardedRefreshTask) {
       inflightQuotaRefreshes.delete(account.id);
     }
   }
 }
 
-async function requestQuotaUsage(accessToken: string, accountId?: string): Promise<{
+/** Keep short-lived dashboard reads in sync with successful, locally validated sharing probes. */
+export function cacheQuotaSummary(account: CodexAccountRecord, summary: CodexQuotaSummary): void {
+  quotaCache.set(account.id, { summary, timestamp: Date.now(), scope: sharedQuotaScope(account) });
+}
+
+/** A sharing report must use this exact workspace, never the login's default workspace. */
+export async function fetchWorkspaceQuota(accessToken: string, accountId: string): Promise<CodexQuotaSummary | undefined> {
+  if (!accountId.trim() || !accessToken) {
+    return undefined;
+  }
+  // Sharing has its own polling and reply deadlines. Make a single live request.
+  const result = await requestQuotaUsage(accessToken, accountId, []);
+  return result.ok && result.payload ? parseUsage(result.payload) : undefined;
+}
+
+async function requestQuotaUsage(accessToken: string, accountId?: string, delaysMs?: readonly number[]): Promise<{
   ok: boolean;
   status: number;
   raw: string;
@@ -235,6 +262,7 @@ async function requestQuotaUsage(accessToken: string, accountId?: string): Promi
       };
     },
     {
+      delaysMs,
       shouldRetryError: isRetriableNetworkError,
       shouldRetryResult: (result) => !result.ok && isRetriableHttpStatus(result.status)
     }

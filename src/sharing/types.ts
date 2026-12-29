@@ -105,6 +105,7 @@ export type AccountUsagePackage = {
 
 export type AccountUsagePackageEntry = {
   accountId: string;
+  quotaUnavailable?: boolean;
   tokenUsage?: DashboardAccountTokenUsageViewModel;
   lifetimeTokenUsage?: DashboardAccountLifetimeTokenUsageViewModel;
 };
