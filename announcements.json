@@ -2,6 +2,29 @@
   "version": "1.0",
   "announcements": [
     {
+      "id": "ann-2026-12-30-codex-accounts-0-1-22-l5-follower-version",
+      "type": "warning",
+      "priority": 900,
+      "releaseVersion": "0.1.22-l5",
+      "title": "Update required for shared accounts",
+      "summary": "Install 0.1.22-l5 so the primary device can confirm your version.",
+      "content": "If you use an account shared with you, install Manager 0.1.22-l5 and reload the VS Code window. Versions l1 through l4 omit the version number from usage reports.\nOnce the primary device receives the first such report, it needs to receive your version number within 24 hours or it will stop sharing with this device.",
+      "targetVersions": "<=0.1.22-l4",
+      "targetLanguages": ["*"],
+      "showOnce": true,
+      "popup": true,
+      "pinned": true,
+      "createdAt": "2026-12-30T00:00:00Z",
+      "expiresAt": null,
+      "locales": {
+        "zh": {
+          "title": "共享账号从端请升级",
+          "summary": "请安装 0.1.22-l5，让主端收到插件版本号。",
+          "content": "如果你在这台设备上使用别人共享的账号，请安装 Manager 0.1.22-l5 并重载 VS Code 窗口。旧版 l1 至 l4 不会上报版本号。\n主端首次收到缺少版本号的用量报表后开始计时。若 24 小时内仍未收到版本号，主端将停止向这台设备共享账号。"
+        }
+      }
+    },
+    {
       "id": "ann-2026-12-29-codex-accounts-0-1-22-l4-usage",
       "type": "fix",
       "priority": 700,

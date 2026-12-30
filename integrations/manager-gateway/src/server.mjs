@@ -486,7 +486,10 @@ async function handleSharingRequest(request, response, url, sharingRelay, config
         return;
       }
       if (operation === "stop" && request.method === "POST") {
-        sendJson(response, 200, await sharingRelay.stopCredentialSync(syncId, auth.userId, token), config);
+        const body = await readJsonBody(request, 32 * 1024).catch(() => {
+          throw new Error("invalid or oversized credential stop body");
+        });
+        sendJson(response, 200, await sharingRelay.stopCredentialSync(syncId, auth.userId, token, body), config);
         return;
       }
     }

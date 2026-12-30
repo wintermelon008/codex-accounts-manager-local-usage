@@ -137,7 +137,7 @@ export class PeerMailbox {
           throw Object.assign(new Error("Migration recipient does not match this connection"), { statusCode: 403 });
         case "credential-syncs/snapshot PUT": return call("updateCredentialSync", id, userId, body);
         case "credential-syncs/ack POST": return call("acknowledgeCredentialSync", id, userId, body);
-        case "credential-syncs/stop POST": return call("stopCredentialSync", id, userId);
+        case "credential-syncs/stop POST": return this.store["stopCredentialSync"]!(id, userId, token, body);
         case "transfers/ GET": return call("getTransferForRecipient", id, userId);
         case "transfers/ack POST": return call("acknowledgeTransfer", id, userId, body);
         case "transfers/return POST": return call("returnTransfer", id, userId, body);

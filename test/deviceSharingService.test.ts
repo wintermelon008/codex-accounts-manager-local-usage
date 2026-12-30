@@ -682,19 +682,19 @@ it("tries the opposite device as listener when the offered direct address is unr
   }
 }, 15_000);
 
-it.each(["direct", "relay"])("rechecks the same workspace and counts only local events after a weekly reset over %s", async (mode) => {
+async function withPolicyPair(
+  mode: string,
+  followerVersion: string,
+  run: (primary: Device, follower: Device, clock: { now: number }, options: SharingServiceOptions) => Promise<void>
+) {
   const relay = mode === "relay" ? await openRelay() : undefined;
-  const options = relay ? { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken } : {};
-  const week = 7 * 86400;
-  const start = Math.floor(Date.now() / 1000) - 3600;
-  const lookup = vi.spyOn(quota, "fetchWorkspaceQuota").mockImplementation(async () => ({
-    weeklyResetTime: start + week, weeklyWindowMinutes: week / 60, weeklyWindowPresent: true,
-    weeklyPercentage: 65, hourlyPercentage: 100, codeReviewPercentage: 100
-  }));
+  const clock = { now: Date.now() };
+  const options: SharingServiceOptions = relay
+    ? { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken }
+    : {};
   try {
-    const [primary, follower] = await Promise.all([createDevice(options), createDevice(options, true)]);
-    vi.mocked(primary.repo.refreshSharedAccountQuota).mockRestore();
-    vi.mocked(follower.repo.refreshSharedAccountQuota).mockRestore();
+    const primary = await createDevice({ ...options, managerVersion: "0.1.22-l8", now: () => clock.now });
+    const follower = await createDevice({ ...options, managerVersion: followerVersion }, true);
     if (relay) {
       await Promise.all([primary.service.poll(), follower.service.poll()]);
       await primary.service.addPeerById(follower.id);
@@ -705,6 +705,244 @@ it.each(["direct", "relay"])("rechecks the same workspace and counts only local 
       await primary.service.configureDirect(await availableAddress());
       await pair(primary, follower);
     }
+    await run(primary, follower, clock, options);
+  } finally {
+    relay?.server.close();
+  }
+}
+
+async function syncAndRead(primary: Device, follower: Device, id: string) {
+  await follower.service.poll();
+  await primary.service.poll();
+  return primary.service.getDashboardView().accountUsageSources?.find((source) => source.accountId === id);
+}
+
+async function notices(device: Device) {
+  const filename = path.join(getPrivateStatePaths(device.context).root, "sharing-notices-v1.json");
+  return JSON.parse(await readFile(filename, "utf8")).pending as Array<{ title: string; detail: string; deadline?: number }>;
+}
+
+async function shareForPolicy(primary: Device, follower: Device, name: string) {
+  const id = await addAccount(primary, name);
+  const root = getPrivateStatePaths(follower.context).root;
+  const dir = path.join(followerHome(root, id), "sessions");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "policy.jsonl"), JSON.stringify({
+    type: "event_msg", timestamp: new Date(Date.now() - 1000).toISOString(),
+    payload: { type: "token_count", info: { last_token_usage: { input_tokens: 35, total_tokens: 35 } } }
+  }) + "\n");
+  await primary.service.startCredentialSyncWithPeer([id], follower.id);
+  return id;
+}
+
+it.each(["direct", "relay"])("applies the three-release cutoff to real %s follower reports", async (mode) => {
+  for (const version of ["0.1.22-l5", "0.1.22-l6"]) {
+    await withPolicyPair(mode, version, async (primary, follower) => {
+      const id = await shareForPolicy(primary, follower, "cutoff");
+      await follower.service.poll();
+      expect(await follower.repo.getAccount(id)).toBeDefined();
+      if (version === "0.1.22-l5") {
+        await expect.poll(async () => {
+          await syncAndRead(primary, follower, id);
+          return follower.repo.getAccount(id);
+        }, { timeout: 5000 }).toBeUndefined();
+        expect(await primary.repo.getAccount(id)).toBeDefined();
+        for (const device of [primary, follower]) {
+          const alert = await notices(device);
+          expect(alert).toHaveLength(1);
+          expect(alert[0]!.detail).toContain("0.1.22-l5");
+          expect(alert[0]!.detail).toContain("0.1.22-l8");
+        }
+      } else {
+        await expect.poll(async () => (await syncAndRead(primary, follower, id))?.calculatedAt, { timeout: 5000 }).toBeDefined();
+        const next = credentials("cutoff", 2);
+        await primary.repo.updateTokens(id, next);
+        await expect.poll(async () => {
+          await syncAndRead(primary, follower, id);
+          return (await follower.repo.getTokens(id))?.accessToken;
+        }, { timeout: 5000 }).toBe(next.accessToken);
+      }
+    });
+  }
+}, 20_000);
+
+it.each(["direct", "relay"])("starts the %s legacy grace period on receipt and expires it without another report", async (mode) => {
+  await withPolicyPair(mode, "", async (primary, follower, clock, options) => {
+    const id = await shareForPolicy(primary, follower, "grace");
+    // The first report arrives well after the share was created and the usage was observed.
+    clock.now += 3 * 3600_000;
+    await expect.poll(async () => (await syncAndRead(primary, follower, id))?.receivedAt, { timeout: 5000 }).toBe(clock.now);
+    expect(await notices(primary)).toMatchObject([{ deadline: clock.now + 24 * 3600_000 }]);
+    await primary.service.dispose();
+    const restarted = new DeviceSharingService(primary.context, primary.repo, vi.fn(), {
+      ...options, managerVersion: "0.1.22-l8", now: () => clock.now
+    });
+    devices.find((device) => device.service === primary.service)!.service = restarted;
+    primary.service = restarted;
+    await restarted.initialize();
+    clock.now += 24 * 3600_000 - 1;
+    await primary.service.poll();
+    expect(primary.service.getDashboardView().credentialSyncs?.some((s) => s.accountIds.includes(id))).toBe(true);
+    clock.now += 1;
+    await primary.service.poll();
+    await expect.poll(async () => {
+      await syncAndRead(primary, follower, id);
+      return follower.repo.getAccount(id);
+    }, { timeout: 5000 }).toBeUndefined();
+    expect(await primary.repo.getAccount(id)).toBeDefined();
+  });
+}, 15_000);
+
+it.each(["direct", "relay"])("keeps the original %s share when a legacy follower upgrades within the grace period", async (mode) => {
+  await withPolicyPair(mode, "", async (primary, follower, clock, options) => {
+    const id = await shareForPolicy(primary, follower, "upgrade");
+    await expect.poll(async () => (await syncAndRead(primary, follower, id))?.calculatedAt, { timeout: 5000 }).toBeDefined();
+    const initial = (await follower.repo.getAccount(id))?.credentialSync?.syncId;
+    expect(initial).toBeDefined();
+    const first = primary.service.getDashboardView().accountUsageSources![0]!.calculatedAt!;
+    await follower.service.dispose();
+    const upgraded = new DeviceSharingService(follower.context, follower.repo, vi.fn(), {
+      ...options, managerVersion: "0.1.22-l8"
+    });
+    devices.find((device) => device.service === follower.service)!.service = upgraded;
+    follower.service = upgraded;
+    await upgraded.initialize();
+    await primary.service.refreshRemoteAccountUsage(id);
+    await expect.poll(async () => (await syncAndRead(primary, follower, id))?.calculatedAt, { timeout: 5000 })
+      .toBeGreaterThan(first);
+    clock.now += 25 * 3600_000;
+    const next = credentials("upgrade", 2);
+    await primary.repo.updateTokens(id, next);
+    await expect.poll(async () => {
+      await primary.service.poll();
+      await upgraded.poll();
+      return (await follower.repo.getTokens(id))?.accessToken;
+    }, { timeout: 5000 }).toBe(next.accessToken);
+    expect((await follower.repo.getAccount(id))?.credentialSync?.syncId).toBe(initial);
+  });
+}, 15_000);
+
+it.each(["direct", "relay"])("withdraws only the repeatedly mismatching account from a %s batch", async (mode) => {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const weekly = (weeklyResetTime: number) => ({
+    weeklyResetTime, weeklyWindowMinutes: 10080, weeklyWindowPresent: true,
+    weeklyPercentage: 65, hourlyPercentage: 100, codeReviewPercentage: 100
+  });
+  const lookup = vi.spyOn(quota, "fetchWorkspaceQuota").mockImplementation(async (_token, workspace) =>
+    weekly(workspace === "fixture-wrong-cycle" ? reset + 86400 : reset));
+  try {
+    await withPolicyPair(mode, "0.1.22-l8", async (primary, follower) => {
+      const bad = await addAccount(primary, "wrong-cycle");
+      const good = await addAccount(primary, "same-cycle");
+      for (const id of [bad, good]) await primary.repo.updateQuota(id, weekly(reset));
+      vi.mocked(follower.repo.refreshSharedAccountQuota).mockRestore();
+      await primary.service.startCredentialSyncWithPeer([bad, good], follower.id);
+      const syncId = primary.service.getDashboardView().credentialSyncs![0]!.syncId;
+      for (const id of [bad, good]) {
+        expect((await primary.repo.getAccount(id))?.credentialSync).toMatchObject({
+          role: "primary", peerUserId: follower.id, syncId
+        });
+      }
+      await expect.poll(async () => (await syncAndRead(primary, follower, bad))?.calculatedAt, { timeout: 5000 }).toBeDefined();
+      expect((await primary.repo.getAccount(bad))?.quotaSummary?.weeklyResetTime).toBe(reset);
+      expect((await follower.repo.getAccount(bad))?.quotaSummary?.weeklyResetTime).toBe(reset + 86400);
+      expect(primary.repo.refreshSharedAccountQuota).toHaveBeenCalledWith(bad, syncId, "primary");
+      expect(await follower.repo.getAccount(bad)).toBeDefined();
+      expect(await follower.repo.getAccount(good)).toBeDefined();
+      // The primary must request confirmation without a manual card refresh.
+      await expect.poll(async () => {
+        await syncAndRead(primary, follower, good);
+        return follower.repo.getAccount(bad);
+      }, { timeout: 5000 }).toBeUndefined();
+      expect(vi.mocked(primary.repo.refreshSharedAccountQuota).mock.calls.filter(([id]) => id === bad).length)
+        .toBeGreaterThanOrEqual(2);
+      expect(primary.service.getDashboardView().credentialSyncs).toMatchObject([{ accountIds: [good] }]);
+      expect((await primary.repo.getAccount(bad))?.credentialSync).toBeUndefined();
+      expect((await primary.repo.getAccount(good))?.credentialSync?.syncId).toBe(syncId);
+      const next = credentials("same-cycle", 2);
+      await primary.repo.updateTokens(good, next);
+      await expect.poll(async () => {
+        await syncAndRead(primary, follower, good);
+        return (await follower.repo.getTokens(good))?.accessToken;
+      }, { timeout: 5000 }).toBe(next.accessToken);
+      expect(await follower.repo.getAccount(bad)).toBeUndefined();
+    });
+  } finally {
+    lookup.mockRestore();
+  }
+}, 15_000);
+
+async function pairWithUsageScanner(relay?: Awaited<ReturnType<typeof openRelay>>) {
+  const options = relay ? { relayUrl: () => relay.url, bootstrapToken: () => relay.bootstrapToken } : {};
+  const [primary, follower] = await Promise.all([createDevice(options), createDevice(options, true)]);
+  vi.mocked(primary.repo.refreshSharedAccountQuota).mockRestore();
+  vi.mocked(follower.repo.refreshSharedAccountQuota).mockRestore();
+  if (relay) {
+    await Promise.all([primary.service.poll(), follower.service.poll()]);
+    await primary.service.addPeerById(follower.id);
+    await follower.service.poll();
+    await follower.service.acceptRequest(follower.service.getDashboardView().pendingRequests[0]!.id, true);
+    await primary.service.poll();
+  } else {
+    await primary.service.configureDirect(await availableAddress());
+    await pair(primary, follower);
+  }
+  return { primary, follower };
+}
+
+it.each(["direct", "relay"])("includes a missed week in the first later %s report without double counting", async (mode) => {
+  const relay = mode === "relay" ? await openRelay() : undefined;
+  const start = Math.floor(Date.now() / 1000) - 3600;
+  const reset = start + 7 * 86400;
+  const lookup = vi.spyOn(quota, "fetchWorkspaceQuota").mockResolvedValue({
+    weeklyResetTime: reset, weeklyWindowMinutes: 10080, weeklyWindowPresent: true,
+    weeklyPercentage: 65, hourlyPercentage: 100, codeReviewPercentage: 100
+  });
+  try {
+    const { primary, follower } = await pairWithUsageScanner(relay);
+    const id = await addAccount(primary, "missed-week");
+    const dir = path.join(followerHome(getPrivateStatePaths(follower.context).root, id), "sessions");
+    await mkdir(dir, { recursive: true });
+    const event = (at: number, total: number, resetsAt?: number) => JSON.stringify({
+      type: "event_msg", timestamp: new Date(at * 1000).toISOString(), payload: {
+        type: "token_count",
+        rate_limits: resetsAt ? { primary: { resets_at: resetsAt, window_minutes: 10080 } } : undefined,
+        info: { last_token_usage: { input_tokens: total, output_tokens: 0, total_tokens: total } }
+      }
+    });
+    // Only the follower holds the previous week's events. Its first report is in the new week.
+    await writeFile(path.join(dir, "rollout.jsonl"),
+      [event(start - 86400, 60, start), event(start - 1, 40), event(start, 12, reset)].join("\n") + "\n");
+    await primary.service.startCredentialSyncWithPeer([id], follower.id);
+    const read = async () => {
+      await follower.service.poll();
+      await primary.service.poll();
+      return primary.service.getDashboardView().accountUsageSources?.find((source) => source.accountId === id);
+    };
+    await expect.poll(read, { timeout: 5000 }).toMatchObject({ tokenUsage: { totalTokens: 12, resetAt: reset } });
+    const first = await read();
+    expect(first?.lifetimeTokenUsage?.totalTokens).toBe(112);
+    await primary.service.refreshRemoteAccountUsage(id);
+    await expect.poll(read, { timeout: 5000 }).toMatchObject({
+      refreshStatus: "updated", tokenUsage: { totalTokens: 12 }, lifetimeTokenUsage: { totalTokens: 112 }
+    });
+    expect((await read())!.calculatedAt).toBeGreaterThan(first!.calculatedAt!);
+  } finally {
+    lookup.mockRestore();
+    relay?.server.close();
+  }
+}, 20_000);
+
+it.each(["direct", "relay"])("rechecks the same workspace and counts only local events after a weekly reset over %s", async (mode) => {
+  const relay = mode === "relay" ? await openRelay() : undefined;
+  const week = 7 * 86400;
+  const start = Math.floor(Date.now() / 1000) - 3600;
+  const lookup = vi.spyOn(quota, "fetchWorkspaceQuota").mockImplementation(async () => ({
+    weeklyResetTime: start + week, weeklyWindowMinutes: week / 60, weeklyWindowPresent: true,
+    weeklyPercentage: 65, hourlyPercentage: 100, codeReviewPercentage: 100
+  }));
+  try {
+    const { primary, follower } = await pairWithUsageScanner(relay);
     const id = await addAccount(primary, "cycle");
     const dir = path.join(followerHome(getPrivateStatePaths(follower.context).root, id), "sessions");
     await mkdir(dir, { recursive: true });

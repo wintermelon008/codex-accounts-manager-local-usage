@@ -14,10 +14,14 @@ const DEFAULT_ANNOUNCEMENT_URL =
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const CACHE_FILE = "announcement_cache.json";
 const READ_IDS_FILE = "announcement_read_ids.json";
+// Legacy clients compare the entire "22-lN" segment as zero. This build
+// reports its version, so skip the legacy notice even in an old shared cache.
+const FOLLOWER_VERSION_NOTICE = "ann-2026-12-30-codex-accounts-0-1-22-l5-follower-version";
 
 export interface AnnouncementOptions {
   version?: string;
   locale?: string;
+  reportsFollowerVersion?: boolean;
 }
 
 export class AnnouncementService {
@@ -185,6 +189,7 @@ export function filterAnnouncements(
   const now = Date.now();
 
   return announcements
+    .filter((item) => item.id !== FOLLOWER_VERSION_NOTICE || options.reportsFollowerVersion === false)
     .filter((item) => matchVersions(currentVersion, item.targetVersions))
     .filter((item) => matchLanguage(locale, item.targetLanguages))
     .filter((item) => !item.expiresAt || parseTime(item.expiresAt) === 0 || parseTime(item.expiresAt) >= now)

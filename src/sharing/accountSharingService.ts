@@ -37,6 +37,11 @@ import {
   type SharingKeyMaterial
 } from "./crypto";
 import { normalizePeerNote } from "./peerNote";
+import { clearSharingNotice, queueSharingNotice, type SharingNotice } from "./sharingNotice";
+import {
+  comparisonInterval, cycleDisagrees, installedManagerVersion, isQuotaInterval, reportedVersion, sameCycle, versionStopReason,
+  VERSION_GRACE_MS, type SharingAccess, type StopReason
+} from "./sharingPolicy";
 import {
   SHARING_PACKAGE_SCHEMA,
   SHARING_RETURN_PACKAGE_SCHEMA,
@@ -69,6 +74,7 @@ import {
   recordReceivedAccountUsage,
   resolveReceivedAccountLifetimeUsage,
   type AccountUsageRefreshResult,
+  type AccountUsageSource,
   type AccountUsageState,
   writeAccountUsageState
 } from "./accountUsage";
@@ -110,6 +116,7 @@ type FollowerUsageSnapshot = AccountTokenUsageSnapshot & {
 };
 
 export type SharingServiceOptions = {
+  managerVersion?: string;
   editor?: SharingEditor;
   ownsSharingLease?: () => boolean;
   retainUsageRequests?: boolean;
@@ -143,6 +150,7 @@ type SharingLocalStateFile = {
 };
 
 export class AccountSharingService implements vscode.Disposable {
+  private readonly managerVersion: string;
   private editor!: SharingEditor;
   private keys: SharingKeyMaterial | undefined;
   private state: SharingState | undefined;
@@ -184,6 +192,7 @@ export class AccountSharingService implements vscode.Disposable {
     () => this.editor.workspace.getConfiguration("http").get<string[]>("noProxy", [])
   );
   private readonly migratedSyncIds = new Set<string>();
+  private readonly checkedLegacyRemovals = new Set<string>();
   private stateWrite: Promise<void> = Promise.resolve();
 
   constructor(
@@ -192,6 +201,7 @@ export class AccountSharingService implements vscode.Disposable {
     private readonly onChanged: () => void,
     private readonly options: SharingServiceOptions = {}
   ) {
+    this.managerVersion = reportedVersion(options.managerVersion ?? installedManagerVersion());
     this.relaySshFallback = options.relaySshFallback;
     this.usageAnalytics =
       options.usageAnalytics ??
@@ -418,7 +428,8 @@ export class AccountSharingService implements vscode.Disposable {
     if (!sync || sync.peerUserId !== destination.options.direct?.peer.userId) {
       throw new Error("找不到可迁移的续期关系");
     }
-    if (sync.state !== "active" || sync.pendingUpdate) {
+    if (sync.state !== "active" || sync.pendingUpdate || sync.access?.stop ||
+        (sync.access && versionStopReason(this.managerVersion, sync.access, this.now()))) {
       throw new Error("请等当前续期更新完成后再迁移");
     }
     const migrated = await withRenewingSchedulerLease(this.repo, `credential-sync-${syncId}`, 60_000, 1000, async () => {
@@ -461,7 +472,7 @@ export class AccountSharingService implements vscode.Disposable {
     this.accountUsageState.sources.push(...usage.sources.filter((source) => source.syncId === sync.syncId));
     await this.persistState();
     await this.persistAccountUsageState();
-    await Promise.all(adopted.accountIds.map((accountId) => this.reconcileAccountCredentialSyncMarker(accountId)));
+    for (const accountId of adopted.accountIds) await this.reconcileAccountCredentialSyncMarker(accountId);
   }
 
   private async markSyncMigrated(syncId: string): Promise<void> {
@@ -967,6 +978,7 @@ export class AccountSharingService implements vscode.Disposable {
     const snapshot: CredentialSyncPackage = {
       schema: CREDENTIAL_SYNC_PACKAGE_SCHEMA,
       syncId,
+      managerVersion: this.managerVersion || undefined,
       version: 1,
       eventId,
       accounts: followerAccounts
@@ -1000,7 +1012,8 @@ export class AccountSharingService implements vscode.Disposable {
     };
     this.state!.credentialSyncs = [...this.state!.credentialSyncs, record];
     await this.persistState();
-    await Promise.all(uniqueIds.map((accountId) => this.reconcileAccountCredentialSyncMarker(accountId)));
+    // Each marker updates the same account index. Parallel writes can lose a sibling.
+    for (const accountId of uniqueIds) await this.reconcileAccountCredentialSyncMarker(accountId);
 
     try {
       await this.publishCredentialSyncRecord(record, exported);
@@ -1034,15 +1047,56 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private async finishCredentialSyncStop(sync: CredentialSyncRecord): Promise<void> {
+    const reason = sync.access?.stop;
+    const peer = reason && this.state!.peers.find((item) => item.userId === sync.peerUserId);
+    const noticeEnvelope = peer && encryptSharingPayload(
+      { schema: "sharing-stop/v1", syncId: sync.syncId, reason, managerVersion: this.managerVersion },
+      this.keys!, this.getProfile().userId, peer.userId, peer.encryptionPublicKey, this.now()
+    );
     try {
-      await this.request(`/v1/sharing/credential-syncs/${encodeURIComponent(sync.syncId)}/stop`, { method: "POST" });
+      await this.request(`/v1/sharing/credential-syncs/${encodeURIComponent(sync.syncId)}/stop`, {
+        method: "POST", ...(noticeEnvelope && { body: JSON.stringify({ noticeEnvelope }) })
+      });
     } catch (error) {
-      if (!sync.pendingStop || readStatusCode(error) !== 404) {
+      if ((!sync.pendingStop && !reason) || readStatusCode(error) !== 404) {
         throw error;
       }
     }
     await this.clearCredentialSyncLocally(sync, sync.role === "follower");
     this.onChanged();
+  }
+
+  private async sharingNotice(
+    sync: CredentialSyncRecord, reason: SharingNotice["reason"], peerVersion?: string,
+    options: { deadline?: number; partial?: boolean; account?: string } = {}
+  ): Promise<void> {
+    const peer = this.state!.peers.find((candidate) => candidate.userId === sync.peerUserId);
+    const id = reason === "missingVersion"
+      ? `upgrade:${sync.peerUserId}:${options.deadline}`
+      : `${sync.syncId}:${reason}:${options.account ?? ""}`;
+    await queueSharingNotice(getPrivateStatePaths(this.context).root, {
+      id, role: sync.role, reason, peer: peer?.note || peer?.displayName || sync.peerDisplayName || "",
+      peerVersion, localVersion: this.managerVersion, ...options
+    }).catch((error: unknown) => console.warn("[codexAccounts] could not queue sharing notice", describeError(error)));
+  }
+
+  private async notifyStoppedFollower(sync: CredentialSyncRecord, remote: CredentialSyncRelayRecord): Promise<void> {
+    if (remote.fromUserId !== sync.peerUserId || remote.stoppedBy !== sync.peerUserId) return;
+    const peer = this.getTrustedPeers().find((candidate) => candidate.userId === sync.peerUserId);
+    if (peer && remote.noticeEnvelope) {
+      try {
+        const notice = decryptSharingPayload(remote.noticeEnvelope, this.keys!, this.getProfile().userId, peer) as {
+          schema?: string; syncId?: string; reason?: StopReason; managerVersion?: string;
+        };
+        if (notice?.schema === "sharing-stop/v1" && notice.syncId === sync.syncId &&
+            (notice.reason === "unknownExpired" || notice.reason === "outdated" || notice.reason === "cycleMismatch")) {
+          return this.sharingNotice(sync, notice.reason, reportedVersion(notice.managerVersion));
+        }
+      } catch {
+        // An unreadable optional notice must never prevent credential cleanup.
+      }
+    }
+    await this.sharingNotice(sync, "stopped");
   }
 
   async shareAccounts(accountIds: readonly string[], peer: SharingPeer, expiresAt: number): Promise<void> {
@@ -1392,6 +1446,7 @@ export class AccountSharingService implements vscode.Disposable {
       if (remote.state === "stopped") {
         try {
           if (local?.role === "follower") {
+            await this.notifyStoppedFollower(local, remote);
             await this.clearCredentialSyncLocally(local, true);
             changed = true;
           }
@@ -1425,6 +1480,17 @@ export class AccountSharingService implements vscode.Disposable {
         if (remote.version === local.version && local.role === "follower" && local.state === "active" &&
             local.peerUserId === peer.userId && remote.state === "active" && this.repo.restoreMissingFollowerLogin) {
           try {
+            // A legacy client could have accepted a smaller batch without
+            // applying the signed removals. Reconcile it once after upgrade.
+            if (!this.checkedLegacyRemovals.has(local.syncId)) {
+              const accounts = await this.repo.listAccounts();
+              if (accounts.some((account) => account.credentialSync?.syncId === remote.syncId &&
+                  !local!.accountIds.includes(account.id))) {
+                packageValue ??= this.decryptCredentialSyncSnapshot(remote, peer);
+                await this.applySignedRemovals(packageValue, peer, accounts);
+              }
+              this.checkedLegacyRemovals.add(local.syncId);
+            }
             for (const id of local.accountIds) {
               const tokens = await this.repo.getTokens(id, { syncExternal: false });
               if (tokens?.idToken && tokens.accessToken) continue;
@@ -1503,6 +1569,7 @@ export class AccountSharingService implements vscode.Disposable {
     if (await this.processSentAccountUsageRequests(sent.usageRequests ?? [])) {
       this.onChanged();
     }
+    await this.reviewSharedAccess();
     const queued = this.accountUsageState.queuedRefreshSyncIds;
     if (queued?.length) {
       const pending = new Set(this.accountUsageState.pendingRequests.map((request) => request.syncId));
@@ -1532,6 +1599,7 @@ export class AccountSharingService implements vscode.Disposable {
         changed = true;
         continue;
       }
+      if (local.access?.stop) continue;
       try {
         const before = JSON.stringify(local);
         const latest = await this.repo.exportSharedAccounts(local.accountIds);
@@ -1858,6 +1926,11 @@ export class AccountSharingService implements vscode.Disposable {
       return false;
     }
     const note = peer.note?.trim();
+    const receivedAt = this.now();
+    const managerVersion = reportedVersion(snapshot.managerVersion);
+    const history = existing ?? this.accountUsageState.sources.find((source) =>
+      source.sourceUserId === sync.peerUserId && source.accounts.some((entry) => sync.accountIds.includes(entry.accountId))
+    );
     this.accountUsageState.sources = [
       ...this.accountUsageState.sources.filter((source) => source.syncId !== sync.syncId),
       {
@@ -1866,9 +1939,11 @@ export class AccountSharingService implements vscode.Disposable {
         sourceDisplayName: note ? note : peer.displayName,
         revision: snapshot.revision,
         calculatedAt: snapshot.calculatedAt,
-        receivedAt: this.now(),
+        receivedAt,
+        managerVersion,
+        missingVersionSince: managerVersion ? undefined : existing?.missingVersionSince ?? receivedAt,
         accounts: snapshot.accounts,
-        usageHistory: recordReceivedAccountUsage(existing, snapshot.accounts, quotaByAccount)
+        usageHistory: recordReceivedAccountUsage(history, snapshot.accounts, quotaByAccount)
       }
     ];
     return true;
@@ -1890,6 +1965,117 @@ export class AccountSharingService implements vscode.Disposable {
       { syncId, requestId, createdAt, status }
     ];
     return true;
+  }
+
+  /** Only signed, newly accepted usage reports can start a grace period or a
+   * cycle recheck. A pre-upgrade cache has no managerVersion field at all. */
+  private async reviewSharedAccess(): Promise<void> {
+    if (!this.managerVersion || this.disposed || this.options.ownsSharingLease?.() === false) return;
+    const active = this.activeCredentialSyncs().filter((sync) => sync.role === "primary" && sync.state === "active");
+    const sources = new Map(this.accountUsageState.sources.map((source) => [source.syncId, source]));
+    const latest = new Map<string, AccountUsageSource>();
+    for (const sync of active) {
+      const source = sources.get(sync.syncId);
+      if (source?.managerVersion === undefined || source.sourceUserId !== sync.peerUserId) continue;
+      const other = latest.get(sync.peerUserId);
+      if (!other || source.revision > other.revision) latest.set(sync.peerUserId, source);
+    }
+    for (const { syncId } of active) {
+      // persistState can merge changes from another window and replace object references.
+      const sync = this.activeCredentialSyncs().find((item) => item.syncId === syncId);
+      if (!sync || this.disposed || sync.role !== "primary") continue;
+      const report = latest.get(sync.peerUserId);
+      if (!report && !sync.access) continue;
+      const access = sync.access ?? {};
+      const priorDeadline = access.missingSince === undefined ? undefined : access.missingSince + VERSION_GRACE_MS;
+      const before = JSON.stringify(access);
+      if (!access.stop && report) {
+        access.peerVersion = report.managerVersion || undefined;
+        access.missingSince = access.peerVersion ? undefined
+          : access.missingSince ?? report.missingVersionSince ?? report.receivedAt;
+      }
+      access.stop ??= versionStopReason(this.managerVersion, access, this.now());
+      const source = sources.get(syncId);
+      const removed = !access.stop && source?.managerVersion !== undefined && source.sourceUserId === sync.peerUserId &&
+        source.revision > (access.checkedRevision ?? -1)
+        ? await this.reviewReportedCycles(sync, source, access) : [];
+      if (removed.length === sync.accountIds.length) {
+        access.stop = "cycleMismatch";
+      } else if (removed.length) {
+        access.removed = [...new Set([...(access.removed ?? []), ...removed])];
+        sync.accountIds = sync.accountIds.filter((id) => !removed.includes(id));
+        sync.credentialFingerprint = undefined;
+      }
+      if (access.stop || removed.length) sync.pendingUpdate = undefined;
+      sync.access = access;
+      const deadline = access.missingSince === undefined ? undefined : access.missingSince + VERSION_GRACE_MS;
+      if (before !== JSON.stringify(access)) {
+        await this.persistState();
+        if (priorDeadline !== undefined && (deadline !== priorDeadline || access.stop)) {
+          await clearSharingNotice(getPrivateStatePaths(this.context).root,
+            `upgrade:${sync.peerUserId}:${priorDeadline}`).catch(() => undefined);
+        }
+        if (deadline !== undefined && !access.stop && deadline !== priorDeadline) {
+          await this.sharingNotice(sync, "missingVersion", undefined, { deadline });
+        }
+        if (access.stop) {
+          await this.sharingNotice(sync, access.stop, access.peerVersion);
+        } else {
+          for (const id of removed) {
+            await this.reconcileAccountCredentialSyncMarker(id);
+            await this.sharingNotice(sync, "cycleMismatch", access.peerVersion, { account: id, partial: true });
+          }
+        }
+        this.onChanged();
+      }
+      if (access.stop) {
+        // Local denial is durable before any network attempt. Retry /stop
+        // until the relay or direct peer has acknowledged the transition.
+        try {
+          await this.finishCredentialSyncStop(sync);
+        } catch (error) {
+          console.warn("[codexAccounts] sharing stop queued:", describeError(error));
+        }
+      }
+    }
+  }
+
+  private async reviewReportedCycles(
+    sync: CredentialSyncRecord, source: AccountUsageSource, access: SharingAccess
+  ): Promise<string[]> {
+    const recheck: NonNullable<SharingAccess["recheck"]> = [];
+    const removed: string[] = [];
+    const candidates = source.accounts.filter((entry) => sync.accountIds.includes(entry.accountId) &&
+      !entry.quotaUnavailable && (entry.quotaInterval || entry.tokenUsage?.status === "tracking"));
+    for (const entry of candidates) {
+      const account = await this.repo.getAccount(entry.accountId).catch(() => undefined);
+      if (account && !account.sharing && !account.credentialSync) {
+        await this.reconcileAccountCredentialSyncMarker(entry.accountId);
+      }
+    }
+    await runWithConcurrencyLimit(candidates, 3, async (entry) => {
+      const id = entry.accountId;
+      const account = await this.repo.getAccount(id).catch(() => undefined);
+      const binding = account?.credentialSync;
+      if (!account || binding?.role !== "primary" ||
+          !cycleDisagrees(comparisonInterval(account, entry, this.now()), entry, source.calculatedAt, this.now())) return;
+      const fresh = await this.repo.refreshSharedAccountQuota(id, binding.syncId, "primary").catch(() => undefined);
+      const current = fresh && comparisonInterval(fresh, entry, this.now());
+      if (!current || !cycleDisagrees(current, entry, source.calculatedAt, this.now())) return;
+      if (access.recheck?.some((item) => item.id === id && sameCycle(item, current))) {
+        removed.push(id);
+      } else {
+        recheck.push({ id, window: current.window, resetAt: current.resetAt });
+      }
+    });
+    access.checkedRevision = source.revision;
+    access.recheck = recheck.length ? recheck : undefined;
+    if (recheck.length) {
+      this.accountUsageState.queuedRefreshSyncIds =
+        [...new Set([...(this.accountUsageState.queuedRefreshSyncIds ?? []), sync.syncId])];
+      await this.persistAccountUsageState();
+    }
+    return removed;
   }
 
   private schedulePrimaryQuotaCheck(): void {
@@ -1973,7 +2159,7 @@ export class AccountSharingService implements vscode.Disposable {
     const now = this.now();
     const accounts = new Map((await this.repo.listAccounts()).map((account) => [account.id, account]));
     if (
-      cached?.calculatedAt &&
+      cached?.calculatedAt && cached.unwindowedByAccount &&
       now - cached.calculatedAt < this.getDirectAccountUsageSyncIntervalMs() &&
       syncs.every((sync) =>
         sync.accountIds.every((id) => {
@@ -2142,6 +2328,7 @@ export class AccountSharingService implements vscode.Disposable {
         return {
           accountId,
           ...(unavailable && { quotaUnavailable: true }),
+          quotaInterval: unavailable ? undefined : accountUsageInterval(account, this.now()),
           tokenUsage: unavailable ? undefined : resolveAccountTokenUsage(account, snapshot, this.now()),
           lifetimeTokenUsage: resolveAccountLifetimeTokenUsage(account, snapshot)
         };
@@ -2149,6 +2336,7 @@ export class AccountSharingService implements vscode.Disposable {
     );
     return {
       schema: ACCOUNT_USAGE_PACKAGE_SCHEMA,
+      managerVersion: this.managerVersion || undefined,
       syncId: sync.syncId,
       requestId,
       revision: Math.max(0, Math.floor(snapshot?.calculatedAt ?? 0)),
@@ -2191,11 +2379,14 @@ export class AccountSharingService implements vscode.Disposable {
       throw new Error("account usage package is invalid");
     }
     const sync = this.state!.credentialSyncs.find((candidate) => candidate.syncId === request.syncId);
-    const allowed = new Set(sync?.accountIds ?? []);
+    const allowed = new Set([...(sync?.accountIds ?? []), ...(sync?.access?.removed ?? [])]);
     if (
       value.accounts.some((entry) => !entry || typeof entry.accountId !== "string" || !allowed.has(entry.accountId))
     ) {
       throw new Error("account usage package contains an unexpected account");
+    }
+    if (sync?.access?.removed?.length) {
+      value.accounts = value.accounts.filter((entry) => sync.accountIds.includes(entry.accountId));
     }
     return value;
   }
@@ -2328,8 +2519,17 @@ export class AccountSharingService implements vscode.Disposable {
     exported?: SharedCodexAccountJson[],
     relaySnapshot?: CredentialSyncRelayRecord
   ): Promise<void> {
+    await this.reloadLocalState();
+    const current = this.activeCredentialSyncs().find((item) => item.syncId === sync.syncId);
+    if (!current || current.role !== "primary" || current.access?.stop ||
+        (current.access && versionStopReason(this.managerVersion, current.access, this.now()))) return;
+    if (current !== sync) {
+      sync = current;
+      exported = undefined;
+    }
     const currentExport = exported ?? (await this.repo.exportSharedAccounts(sync.accountIds));
-    if (currentExport.length !== sync.accountIds.length) {
+    if (currentExport.length !== sync.accountIds.length ||
+        (sync.access?.removed?.length && currentExport.some((entry) => !entry.id || !sync.accountIds.includes(entry.id)))) {
       throw new Error("A primary sync account is no longer available locally");
     }
     const credentialFingerprint = credentialSnapshotFingerprint(currentExport);
@@ -2459,6 +2659,8 @@ export class AccountSharingService implements vscode.Disposable {
     const snapshot: CredentialSyncPackage = {
       schema: CREDENTIAL_SYNC_PACKAGE_SCHEMA,
       syncId: sync.syncId,
+      managerVersion: this.managerVersion || undefined,
+      removedAccountIds: sync.access?.removed,
       version,
       eventId,
       accounts: exported.map(withoutRefreshToken)
@@ -2491,6 +2693,7 @@ export class AccountSharingService implements vscode.Disposable {
   }
 
   private decryptCredentialSyncSnapshot(remote: CredentialSyncRelayRecord, peer: SharingPeer): CredentialSyncPackage {
+    if (!remote.envelope) throw new Error("Missing active credential sync envelope");
     const value = decryptSharingPayload(remote.envelope, this.keys!, this.getProfile().userId, {
       userId: peer.userId,
       identityPublicKey: peer.identityPublicKey
@@ -2506,6 +2709,7 @@ export class AccountSharingService implements vscode.Disposable {
   ): Promise<string[]> {
     await this.assertNoCredentialSyncConflict(snapshot.accounts, syncId);
     const existingAccounts = await this.repo.listAccounts();
+    await this.applySignedRemovals(snapshot, peer, existingAccounts);
     const newEntries: SharedCodexAccountJson[] = [];
     const accountIds: string[] = [];
     const syncInfo: CodexAccountCredentialSyncInfo = {
@@ -2558,6 +2762,24 @@ export class AccountSharingService implements vscode.Disposable {
       );
     }
     return [...new Set(accountIds)];
+  }
+
+  private async applySignedRemovals(
+    snapshot: CredentialSyncPackage, peer: SharingPeer, accounts: readonly CodexAccountRecord[]
+  ): Promise<void> {
+    const removed = snapshot.removedAccountIds;
+    if (!removed?.length) return;
+    const sync = this.activeCredentialSyncs().find((item) =>
+      item.syncId === snapshot.syncId && item.role === "follower" && item.peerUserId === peer.userId);
+    if (!sync) return;
+    const retained = new Set(snapshot.accounts.map((entry) => previewSharedEntry(entry).storageId));
+    if (removed.some((id) => retained.has(id))) throw new Error("Conflicting account removal");
+    for (const id of removed) {
+      const binding = accounts.find((account) => account.id === id)?.credentialSync;
+      if (binding?.syncId !== sync.syncId || binding.role !== "follower" || binding.peerUserId !== peer.userId) continue;
+      await this.repo.removeCredentialSyncFollowerAccount(id, sync.syncId, sync.transport);
+      await this.sharingNotice(sync, "cycleMismatch", reportedVersion(snapshot.managerVersion), { partial: true, account: id });
+    }
   }
 
   private async assertNoCredentialSyncConflict(
@@ -2617,10 +2839,13 @@ export class AccountSharingService implements vscode.Disposable {
       }
     }
     if (!removeFollowerAccounts) {
-      await Promise.all(accountIds.map((accountId) => this.reconcileAccountCredentialSyncMarker(accountId)));
+      for (const accountId of accountIds) await this.reconcileAccountCredentialSyncMarker(accountId);
     }
     await this.persistState();
-    this.accountUsageState.sources = this.accountUsageState.sources.filter((source) => source.syncId !== sync.syncId);
+    // Policy stops keep the last per-device totals for a later re-share.
+    if (!sync.access?.stop) {
+      this.accountUsageState.sources = this.accountUsageState.sources.filter((source) => source.syncId !== sync.syncId);
+    }
     this.accountUsageState.refreshResults = this.accountUsageState.refreshResults?.filter((result) => result.syncId !== sync.syncId);
     this.accountUsageSubmissions.delete(sync.syncId);
     this.accountUsageState.pendingRequests = this.accountUsageState.pendingRequests.filter(
@@ -4068,6 +4293,9 @@ function validateCredentialSyncPackage(
     value.syncId !== expectedSyncId ||
     value.version !== expectedVersion ||
     value.eventId !== expectedEventId ||
+    (value.removedAccountIds !== undefined && (!Array.isArray(value.removedAccountIds) ||
+      value.removedAccountIds.length > MAX_SHARED_ACCOUNTS ||
+      !value.removedAccountIds.every((id) => typeof id === "string" && id.length > 0 && id.length <= 256))) ||
     !Array.isArray(value.accounts) ||
     value.accounts.length === 0 ||
     value.accounts.length > MAX_SHARED_ACCOUNTS
@@ -4089,6 +4317,7 @@ function isAccountUsagePackageEntry(value: unknown): value is AccountUsagePackag
   return (
     typeof entry.accountId === "string" &&
     entry.accountId.trim().length > 0 &&
+    (entry.quotaInterval === undefined || isQuotaInterval(entry.quotaInterval)) &&
     (entry.quotaUnavailable === undefined || typeof entry.quotaUnavailable === "boolean") &&
     (entry.tokenUsage === undefined || isAccountUsageWindow(entry.tokenUsage)) &&
     (entry.lifetimeTokenUsage === undefined || isAccountUsageLifetime(entry.lifetimeTokenUsage))

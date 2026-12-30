@@ -4,6 +4,8 @@ import type {
   DashboardAccountTokenUsageViewModel
 } from "../domain/dashboard/types";
 import type { SharingEnvelope, SharingKeyMaterial } from "./crypto";
+import type { AccountUsageInterval } from "../domain/accountUsageInterval";
+import type { SharingAccess } from "./sharingPolicy";
 
 export const SHARING_PACKAGE_SCHEMA = "codex-account-sharing-package/v1";
 export const SHARING_RETURN_PACKAGE_SCHEMA = "codex-account-sharing-return/v1";
@@ -49,6 +51,8 @@ export type CredentialSyncPackage = {
   version: number;
   eventId: string;
   accounts: SharedCodexAccountJson[];
+  removedAccountIds?: string[];
+  managerVersion?: string;
 };
 
 export type CredentialSyncPendingUpdate = {
@@ -74,6 +78,7 @@ export type CredentialSyncRecord = {
   credentialFingerprint?: string;
   pendingUpdate?: CredentialSyncPendingUpdate;
   pendingStop?: true;
+  access?: SharingAccess;
   createdAt: number;
 };
 
@@ -84,9 +89,10 @@ export type CredentialSyncRelayRecord = {
   toUserId: string;
   version: number;
   eventId: string;
-  envelope: SharingEnvelope;
+  envelope?: SharingEnvelope;
   state: "active" | "stopped";
   stoppedBy?: string;
+  noticeEnvelope?: SharingEnvelope;
   acknowledgedVersion: number;
   createdAt: number;
   updatedAt: number;
@@ -95,6 +101,7 @@ export type CredentialSyncRelayRecord = {
 export type AccountUsagePackage = {
   schema: typeof ACCOUNT_USAGE_PACKAGE_SCHEMA;
   syncId: string;
+  managerVersion?: string;
   /** Present for one-shot reads; omitted for automatic follower updates. */
   requestId?: string;
   refreshResult?: "updated" | "failed";
@@ -105,6 +112,7 @@ export type AccountUsagePackage = {
 
 export type AccountUsagePackageEntry = {
   accountId: string;
+  quotaInterval?: AccountUsageInterval;
   quotaUnavailable?: boolean;
   tokenUsage?: DashboardAccountTokenUsageViewModel;
   lifetimeTokenUsage?: DashboardAccountLifetimeTokenUsageViewModel;

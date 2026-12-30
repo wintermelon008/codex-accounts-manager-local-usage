@@ -106,6 +106,7 @@ import {
 import { registerWakeupScheduler } from "./wakeupRegistration";
 import { DeviceSharingService, type ManagerSharingController } from "../../sharing";
 import { SHARING_ENABLED_KEY } from "../../sharing/sharingHost";
+import { watchSharingNotices } from "../../sharing/sharingNotice";
 import { ensureManagedDaemon } from "../../runtime/managedDaemonInstall";
 import { DaemonSharingClient, readSharingPreferences } from "./daemonSharingClient";
 import { persistOAuthAccount } from "../../application/accounts/oauthImport";
@@ -465,6 +466,7 @@ export class AccountsWorkbench {
       }
     }
     await measureStep("daemon.ensure", () => this.initializeManagedDaemon());
+    this.context.subscriptions.push(watchSharingNotices(this.privateStatePaths.root, vscode.window));
     await measureStep("accountSharing.init", async () => {
       try {
         await this.accountSharing.initialize();

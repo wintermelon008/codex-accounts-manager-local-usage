@@ -591,6 +591,9 @@ describe("AccountSharingService follower usage refresh", () => {
         primary.runtime.state.peers.push({ ...device.profile, relationship: "trusted", addedAt: now });
         device.runtime.state.peers.push({ ...primary.profile, relationship: "trusted", addedAt: now });
         const syncId = device === online ? "usage-sync-online" : "usage-sync-offline";
+        primary.localAccount.credentialSync ??= {
+          syncId, role: "primary", peerUserId: device.profile.userId, since: now - 60_000
+        };
         device.localAccount.credentialSync = {
           syncId, role: "follower", peerUserId: primary.profile.userId, since: now - 60_000
         };

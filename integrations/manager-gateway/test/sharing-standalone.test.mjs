@@ -144,6 +144,59 @@ it("continues one group's bidirectional sharing, usage and active loans on a sta
   assert.equal((await sharing(c.mailboxToken, `${transferRoute}/return`, { method: "POST" })).state, "returned");
 });
 
+it("delivers an opaque primary stop notice through restart and still accepts legacy stops", async (t) => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), "manager-sharing-stop-"));
+  const options = { stateDir, bootstrapToken: "fixture" };
+  const relay = createSharingRelay(options);
+  await relay.init();
+  const server = createGatewayServer({ config: { server: {} }, sharingRelay: relay, sharingOnly: true });
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  const address = await listen(server, "127.0.0.1", 0);
+  const url = `http://${address.host}:${address.port}/v1/sharing`;
+  const register = (displayName) => relay.registerProfile({
+    displayName, userId: `rw_${randomUUID()}`, identityPublicKey: randomUUID(), encryptionPublicKey: randomUUID()
+  }, options.bootstrapToken);
+  const primary = await register("primary");
+  const follower = await register("follower");
+  const from = primary.profile.userId;
+  const to = follower.profile.userId;
+  const friend = await relay.createRequest(from, to, primary.mailboxToken);
+  await relay.updateRequest(friend.id, to, true, follower.mailboxToken);
+  const start = () => relay.createCredentialSync(from, {
+    syncId: randomUUID(), recipientUserId: to, version: 1, eventId: randomUUID(), envelope: { ciphertext: "credentials" }
+  }, primary.mailboxToken);
+  const stop = (sync, device, body, status = 200) => json(url, `/credential-syncs/${sync.syncId}/stop`, {
+    method: "POST", token: device.mailboxToken, status, body
+  });
+  const legacy = await stop(await start(), follower);
+  assert.equal(legacy.state, "stopped");
+  assert.equal(legacy.noticeEnvelope, undefined);
+  assert.equal(legacy.envelope, undefined);
+  const sync = await start();
+  const noticeEnvelope = {
+    schema: "codex-account-sharing-envelope/v1", senderUserId: from, recipientUserId: to,
+    senderIdentityPublicKey: primary.profile.identityPublicKey, ephemeralPublicKey: "ephemeral",
+    salt: "salt", nonce: "nonce", authTag: "tag", ciphertext: "notice", createdAt: Date.now(), signature: "signature"
+  };
+  await stop(sync, follower, { noticeEnvelope }, 403);
+  await stop(sync, primary, { noticeEnvelope: { ...noticeEnvelope, recipientUserId: from } }, 400);
+  await stop(sync, primary, { noticeEnvelope: { ...noticeEnvelope, ciphertext: "x".repeat(33 * 1024) } }, 400);
+  assert.equal((await relay.getCredentialSync(sync.syncId, to, follower.mailboxToken)).state, "active");
+  const stopped = await stop(sync, primary, { noticeEnvelope: { ...noticeEnvelope, unexpected: "private" } });
+  assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.envelope, undefined);
+  assert.deepEqual(stopped.noticeEnvelope, noticeEnvelope);
+  assert.deepEqual(await stop(sync, primary), stopped);
+  const restarted = createSharingRelay(options);
+  await restarted.init();
+  assert.deepEqual(await restarted.listIncomingCredentialSyncs(to, follower.mailboxToken), [stopped]);
+  await restarted.acknowledgeCredentialSync(sync.syncId, to, { version: sync.version }, follower.mailboxToken);
+  assert.deepEqual(await restarted.listIncomingCredentialSyncs(to, follower.mailboxToken), []);
+});
+
 async function json(url, route, { token, method = "GET", status = 200, body } = {}) {
   const headers = {};
   if (token) {

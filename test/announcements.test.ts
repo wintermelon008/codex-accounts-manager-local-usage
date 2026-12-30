@@ -20,6 +20,33 @@ afterEach(async () => {
 });
 
 describe("AnnouncementService", () => {
+  it("delivers the upgrade popup once to old followers and ignores it after installing l5", async () => {
+    const root = path.resolve(__dirname, "..");
+    const storage = await makeTempDir();
+    const service = new AnnouncementService(storage, root);
+    process.env["CODEX_ACCOUNTS_ANNOUNCEMENT_DEV_LOCAL"] = "1";
+    const notice = "ann-2026-12-30-codex-accounts-0-1-22-l5-follower-version";
+    const previous = "ann-2026-12-29-codex-accounts-0-1-22-l4-usage";
+    await service.markAsRead(previous);
+    const legacy = { reportsFollowerVersion: false, locale: "zh-CN" };
+    for (const version of ["0.1.22-l1", "0.1.22-l2", "0.1.22-l3", "0.1.22-l4"]) {
+      const state = await service.getState({ ...legacy, version });
+      expect(state.popupAnnouncement).toMatchObject({ id: notice, releaseVersion: "0.1.22-l5", showOnce: true });
+      expect(state.popupAnnouncement?.content).toContain("首次收到");
+      expect(state.popupAnnouncement?.content).toContain("24 小时");
+      expect(state.unreadIds).not.toContain(previous);
+    }
+
+    const old = { ...legacy, version: "0.1.22-l4", locale: "en" };
+    expect((await service.getState(old)).popupAnnouncement?.content).toContain("24 hours");
+    const current = await service.getState({ version: "0.1.22-l5", locale: "zh" });
+    expect(current.popupAnnouncement).toBeNull();
+    expect(current.unreadIds).not.toContain(notice);
+    expect(current.announcements.map((item) => item.id)).toContain(previous);
+    await service.markAsRead(notice);
+    expect((await service.getState(old)).popupAnnouncement).toBeNull();
+  });
+
   it("filters localized announcements and sorts pinned items first", () => {
     const normalized = normalizeAnnouncementResponse({
       announcements: [

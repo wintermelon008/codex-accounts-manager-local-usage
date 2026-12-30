@@ -13,6 +13,7 @@ const MAX_USAGE_REQUESTS_PER_USER = 64;
 const MAX_USAGE_UPDATES_PER_USER = 64;
 const USAGE_REQUEST_TTL_MS = 60 * 1000;
 const MAX_USAGE_ENVELOPE_BYTES = 512 * 1024;
+const MAX_STOP_NOTICE_BYTES = 32 * 1024;
 const SYNC_ID_PATTERN = /^[A-Za-z0-9_-]{16,80}$/u;
 
 /**
@@ -570,14 +571,20 @@ function createSharingRelay({ stateDir, bootstrapToken, now = () => Date.now() }
       return publicCredentialSync(sync);
     },
 
-    async stopCredentialSync(syncId, userId, token) {
+    async stopCredentialSync(syncId, userId, token, body) {
       await ensureInitialized();
       assertUserToken(userId, token);
       const sync = state.credentialSyncs.find((candidate) => candidate.syncId === normalizeSyncId(syncId));
       if (!sync || (sync.fromUserId !== userId && sync.toUserId !== userId)) {
         throw httpError(404, "credential sync not found");
       }
+      if (body?.noticeEnvelope !== undefined && sync.fromUserId !== userId) {
+        throw httpError(403, "only the primary may attach a stop notice");
+      }
       if (sync.state !== "stopped") {
+        if (body?.noticeEnvelope !== undefined) {
+          sync.noticeEnvelope = normalizeStopNotice(body.noticeEnvelope, sync);
+        }
         sync.state = "stopped";
         sync.stoppedBy = userId;
         sync.stopAcknowledgedBy = [userId];
@@ -925,7 +932,10 @@ function publicCredentialSync(sync) {
     toUserId: sync.toUserId,
     version: sync.version,
     eventId: sync.eventId,
-    envelope: sync.envelope,
+    // A stopped relationship remains readable until acknowledged. It must
+    // never deliver the last login while the follower is catching up.
+    ...(sync.state === "active" && { envelope: sync.envelope }),
+    ...(sync.state === "stopped" && sync.noticeEnvelope && { noticeEnvelope: sync.noticeEnvelope }),
     state: sync.state,
     stoppedBy: sync.stoppedBy,
     acknowledgedVersion: sync.acknowledgedVersion,
@@ -974,6 +984,28 @@ function normalizeEventId(value) {
     throw httpError(400, "credential sync event ID is invalid");
   }
   return normalized;
+}
+
+function normalizeStopNotice(value, sync) {
+  if (!value || value.schema !== "codex-account-sharing-envelope/v1" ||
+      value.senderUserId !== sync.fromUserId || value.recipientUserId !== sync.toUserId ||
+      !Number.isFinite(value.createdAt) || Buffer.byteLength(JSON.stringify(value), "utf8") > MAX_STOP_NOTICE_BYTES) {
+    throw httpError(400, "invalid encrypted stop notice");
+  }
+  // Keep only the opaque envelope. The recipient authenticates and decrypts it.
+  const notice = {
+    schema: value.schema,
+    senderUserId: value.senderUserId,
+    recipientUserId: value.recipientUserId,
+    createdAt: value.createdAt
+  };
+  for (const key of ["senderIdentityPublicKey", "ephemeralPublicKey", "salt", "nonce", "authTag", "ciphertext", "signature"]) {
+    if (typeof value[key] !== "string" || !value[key]) {
+      throw httpError(400, "invalid encrypted stop notice");
+    }
+    notice[key] = value[key];
+  }
+  return notice;
 }
 
 function normalizeCredentialEnvelope(value) {

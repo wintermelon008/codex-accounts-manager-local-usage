@@ -39,6 +39,9 @@ export type AccountUsagePendingRequest = {
 
 export type AccountUsageSource = {
   syncId: string;
+  /** Absent in pre-upgrade caches. An empty string records a new legacy reply. */
+  managerVersion?: string;
+  missingVersionSince?: number;
   sourceUserId: string;
   sourceDisplayName?: string;
   revision: number;

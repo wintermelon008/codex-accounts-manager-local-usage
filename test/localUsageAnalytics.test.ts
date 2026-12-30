@@ -1399,7 +1399,131 @@ describe("LocalUsageAnalyticsService", () => {
     expect(ordinary.exactByAccount).toBeUndefined();
     expect(ordinary.windowsByAccount).toEqual(next.windowsByAccount);
     expect(ordinary.lifetimeByAccount).toEqual(next.lifetimeByAccount);
-    expect(ordinary.lifetimeByAccount?.["a"]?.totalTokens).toBe(150);
+    expect(ordinary.lifetimeByAccount?.["a"]).toMatchObject({
+      totalTokens: 250, windowCount: 1, lastObservedAt: NOW,
+      byModel: [{ model: "model-b", totalTokens: 140 }, { model: "model-a", totalTokens: 110 }]
+    });
+  });
+
+  it("backfills untagged events over a legacy cache without adding the same quota records twice", async () => {
+    const root = await createTempDirectory();
+    const day = 86_400_000;
+    const prior = NOW - 50 * day;
+    const id = "shared";
+    const home = followerHome(root, id);
+    const sessions = path.join(home, "sessions");
+    const resetAt = Math.floor(prior / 1000) + 3600;
+    const tagged = buildTestAccountUsageWindow(resetAt, 60, prior);
+    await writeFile(path.join(root, ACCOUNT_TOKEN_USAGE_CACHE_FILE_NAME), JSON.stringify({
+      schemaVersion: 5,
+      snapshot: {
+        status: "ready", isRefreshing: false, calculatedAt: NOW - day, windowsByAccount: {},
+        lifetimeWindowsByAccount: { [id]: [tagged] }, hourlyActivityByAccount: {}
+      }
+    }));
+    const file = await writeSession(sessions, "history.jsonl", [
+      { type: "turn_context", payload: { model: tagged.byModel[0]!.model } },
+      cumulativeTokenCountEvent(new Date(prior).toISOString(), testTotals(60), undefined,
+        { primary: { resets_at: resetAt, window_minutes: 300 } }),
+      cumulativeTokenCountEvent(new Date(prior + 1).toISOString(), testTotals(100))
+    ]);
+    await utimes(file, prior / 1000, prior / 1000);
+    let now = NOW;
+    const options = {
+      globalStoragePath: root, now: () => now, timeZone: TIME_ZONE, backgroundRefreshEnabled: false,
+      listAccounts: async () => [{ id, credentialSync: {
+        role: "follower" as const, peerUserId: "peer", since: prior - day, syncId: "sync", quotaCheckFailed: true
+      } }]
+    };
+    const upgrade = waitForRefresh();
+    const dashboard = new LocalUsageAnalyticsService({ ...options, rebuildLegacyCache: true });
+    await dashboard.getSnapshots(upgrade.resolve);
+    await upgrade.promise;
+    const snapshot = await readCachedAccountTokenUsage(root);
+    expect(snapshot?.lifetimeByAccount?.[id]).toMatchObject({
+      totalTokens: 100, windowCount: 1, lastObservedAt: prior + 1,
+      byModel: [expect.objectContaining({ totalTokens: 100 })]
+    });
+    expect(snapshot?.windowsByAccount).toEqual({});
+    expect(snapshot?.exactByAccount).toBeUndefined();
+    expect(JSON.stringify(snapshot)).not.toContain("history.jsonl");
+    const refresh = async () => (await new LocalUsageAnalyticsService(options).refreshAccountTokenUsage(1000));
+    expect((await refresh()).lifetimeByAccount?.[id]?.totalTokens).toBe(100);
+    // A long gap since the last scan must include the first missed month.
+    now += 50 * day;
+    const missed = await writeSession(sessions, "missed.jsonl", [
+      tokenCountEvent(new Date(NOW + day).toISOString(), 5)
+    ]);
+    await utimes(missed, (NOW + day) / 1000, (NOW + day) / 1000);
+    expect((await refresh()).lifetimeByAccount?.[id]?.totalTokens).toBe(105);
+    await rm(file);
+    await rm(missed);
+    expect((await refresh()).lifetimeByAccount?.[id]?.totalTokens).toBe(105);
+  });
+
+  it("includes the part of a quota window before a long scan gap and newly recognized shared profiles", async () => {
+    const root = await createTempDirectory();
+    const day = 86_400_000;
+    let now = NOW;
+    const ids = ["one"];
+    const service = new LocalUsageAnalyticsService({
+      globalStoragePath: root, now: () => now, timeZone: TIME_ZONE,
+      listAccounts: async () => ids.map((id) => ({
+        id, credentialSync: { role: "follower" as const, peerUserId: "peer", since: 1, syncId: id }
+      }))
+    });
+    const at = NOW - 2 * day;
+    const reset = (NOW + 5 * day) / 1000;
+    const write = async (name: string, time: number, tokens: number) => {
+      const file = await writeSession(path.join(followerHome(root, "one"), "sessions"), name, [
+        cumulativeTokenCountEvent(new Date(time).toISOString(), testTotals(tokens), undefined,
+          { primary: { resets_at: reset, window_minutes: 10080 } })
+      ]);
+      await utimes(file, time / 1000, time / 1000);
+    };
+    await write("before.jsonl", at, 60);
+    const refresh = async () => (await service.refreshAccountTokenUsage(1000)).lifetimeByAccount;
+    expect((await refresh())?.["one"]?.totalTokens).toBe(60);
+    await write("after.jsonl", NOW + day, 40);
+    now += 60 * day;
+    expect((await refresh())?.["one"]?.totalTokens).toBe(100);
+
+    const old = await writeSession(path.join(root, "ide-home", "sessions"), "shared.jsonl", [
+      tokenCountEvent(new Date(at).toISOString(), 17)
+    ]);
+    await utimes(old, at / 1000, at / 1000);
+    await writeFile(path.join(root, "ide-usage-windows.json"), JSON.stringify([
+      { at: at - 1, profile: path.basename(followerHome(root, "two")) }
+    ]));
+    ids.push("two");
+    expect(await refresh()).toMatchObject({ one: { totalTokens: 100 }, two: { totalTokens: 17 } });
+  });
+
+  it("counts an unwindowed session once across archives, restarts, and newly appended activity", async () => {
+    const root = await createTempDirectory();
+    const id = "offline";
+    const home = followerHome(root, id);
+    const sessions = path.join(home, "sessions");
+    const data = [tokenCountEvent(new Date(NOW - 2000).toISOString(), 30)];
+    const file = await writeSession(sessions, "usage.jsonl", data);
+    const refresh = async () => new LocalUsageAnalyticsService({
+      globalStoragePath: root, now: () => NOW, timeZone: TIME_ZONE,
+      listAccounts: async () => [{ id, credentialSync: {
+        role: "follower", peerUserId: "peer", since: 1, syncId: "sync"
+      } }]
+    }).refreshAccountTokenUsage(1000);
+    const first = await refresh();
+    expect(first.lifetimeByAccount?.[id]).toMatchObject({ totalTokens: 30, windowCount: 0 });
+    expect(first.windowsByAccount).toEqual({});
+    expect(first.exactByAccount).toBeUndefined();
+    const archived = await writeSession(path.join(home, "archived_sessions"), "usage.jsonl", data);
+    expect((await refresh()).lifetimeByAccount?.[id]?.totalTokens).toBe(30);
+    await rm(file);
+    await appendFile(archived, JSON.stringify(tokenCountEvent(new Date(NOW).toISOString(), 12)) + "\n");
+    expect((await refresh()).lifetimeByAccount?.[id]?.totalTokens).toBe(42);
+    await rm(archived);
+    await writeSession(sessions, "later.jsonl", data);
+    expect((await refresh()).lifetimeByAccount?.[id]?.totalTokens).toBe(72);
   });
 
   it("uses both native scope identifiers and gives the runtime journal precedence", async () => {
