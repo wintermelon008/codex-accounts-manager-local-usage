@@ -2,6 +2,29 @@
   "version": "1.0",
   "announcements": [
     {
+      "id": "ann-2026-12-30-codex-accounts-0-1-22-l5-auto-resume",
+      "type": "feature",
+      "priority": 800,
+      "releaseVersion": "0.1.22-l5",
+      "title": "Resume sharing after an update",
+      "summary": "The primary can resume sharing when the original follower updates Manager.",
+      "content": "If the primary shows “Resumes after follower upgrade”, install the 0.1.22-l5 build with automatic recovery on the original follower and reload the VS Code window. Once the primary verifies the pairing and version, it shares the original accounts again.\nThe primary can select “Cancel auto-resume” under Renewal sync. Manual stops and quota cycle mismatches still require manual sharing.",
+      "targetVersions": "*",
+      "targetLanguages": ["*"],
+      "showOnce": true,
+      "popup": false,
+      "pinned": true,
+      "createdAt": "2026-12-30T12:00:00Z",
+      "expiresAt": null,
+      "locales": {
+        "zh": {
+          "title": "从设备升级后自动恢复共享",
+          "summary": "因版本问题停用的共享，原从设备升级并通过检查后可自动恢复。",
+          "content": "如果主设备显示「等待从端升级 · 自动恢复」，请在原从设备安装支持自动恢复的 l5 更新包并重载 VS Code 窗口。旧版 l5 也需要覆盖安装。主设备确认配对和版本符合要求后，会自动恢复原账号的共享。\n主设备可在「续期同步」中点「取消自动恢复」。手动停止或因配额周期不一致停用的账号仍需手动重新共享。"
+        }
+      }
+    },
+    {
       "id": "ann-2026-12-30-codex-accounts-0-1-22-l5-follower-version",
       "type": "warning",
       "priority": 900,

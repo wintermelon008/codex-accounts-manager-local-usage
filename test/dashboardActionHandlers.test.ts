@@ -37,6 +37,25 @@ vi.mock("../src/sessions", async () => {
 import { executeDashboardActionMessage } from "../src/presentation/dashboard/actionHandlers";
 
 describe("executeDashboardActionMessage", () => {
+  it("cancels a waiting sync by its ID after the account marker has been cleared", async () => {
+    const stopCredentialSyncForAccount = vi.fn().mockResolvedValue(true);
+    const returnAccount = vi.fn();
+    const schedulePublishState = vi.fn();
+    const result = await executeDashboardActionMessage({
+      repo: { getAccount: vi.fn().mockResolvedValue({ id: "owner" }) },
+      resolveLanguage: () => "zh",
+      schedulePublishState,
+      accountSharing: { stopCredentialSyncForAccount, returnAccount }
+    } as unknown as DashboardActionContext, {
+      type: "dashboard:action", requestId: "cancel-wait", action: "returnSharedAccount",
+      accountId: "owner", payload: { sharingSyncId: "wait-1" }
+    });
+    expect(result.status).toBe("completed");
+    expect(stopCredentialSyncForAccount).toHaveBeenCalledExactlyOnceWith("owner", "wait-1");
+    expect(returnAccount).not.toHaveBeenCalled();
+    expect(schedulePublishState).toHaveBeenCalledOnce();
+  });
+
   it.each<{ payload: DashboardActionPayload; expectedInput: string | undefined }>([
     { payload: { sharingOperation: "copyDirectInvitation", url: "http://127.0.0.1:43121" }, expectedInput: "http://127.0.0.1:43121" },
     { payload: { sharingOperation: "configureDirect", url: "http://127.0.0.1:43121" }, expectedInput: "http://127.0.0.1:43121" },

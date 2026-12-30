@@ -13,6 +13,7 @@ export type SharingNotice = {
   localVersion: string;
   peerVersion?: string;
   partial?: boolean;
+  autoRestore?: boolean;
 };
 
 type Prompt = { key: string; title: string; detail: string; deadline?: number };
@@ -66,10 +67,13 @@ function buildPrompt(notice: SharingNotice): Prompt {
     : primaryVersion && followerVersion && version.test(primaryVersion) && version.test(followerVersion)
       ? `从设备版本 ${followerVersion} 比主设备版本 ${primaryVersion} 落后至少 3 个 l 小版本。`
       : "从设备的插件版本比主设备落后至少 3 个 l 小版本。";
+  const recovery = notice.autoRestore
+    ? "原从设备安装支持自动恢复的 l5 更新包或后续版本并通过版本检查后，共享会自动恢复。"
+    : primary ? "更新后请重新共享。" : `更新后请联系${peer}重新共享。`;
   return {
     key,
     title: primary ? `已停止向${peer}共享账号` : "共享已停止，请更新 Account Manager",
-    detail: reason + "\n" + update + (primary ? "更新后请重新共享。" : `更新后请联系${peer}重新共享。`)
+    detail: reason + "\n" + update + recovery
   };
 }
 

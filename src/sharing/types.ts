@@ -6,6 +6,7 @@ import type {
 import type { SharingEnvelope, SharingKeyMaterial } from "./crypto";
 import type { AccountUsageInterval } from "../domain/accountUsageInterval";
 import type { SharingAccess } from "./sharingPolicy";
+import type { VersionRecovery } from "./versionRecovery";
 
 export const SHARING_PACKAGE_SCHEMA = "codex-account-sharing-package/v1";
 export const SHARING_RETURN_PACKAGE_SCHEMA = "codex-account-sharing-return/v1";
@@ -79,6 +80,8 @@ export type CredentialSyncRecord = {
   pendingUpdate?: CredentialSyncPendingUpdate;
   pendingStop?: true;
   access?: SharingAccess;
+  /** Set only by a local version-policy stop, before sending the stop. */
+  pendingRecovery?: VersionRecovery;
   createdAt: number;
 };
 
@@ -187,6 +190,7 @@ export type SharingState = {
   pendingRequests: SharingRequest[];
   leases: SharingLease[];
   credentialSyncs: CredentialSyncRecord[];
+  versionRecoveries?: VersionRecovery[];
   processedTransferIds: string[];
 };
 

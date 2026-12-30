@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { SharingPublicProfile } from "./types";
+import type { SharingPublicProfile, SharingTransfer } from "./types";
 import { readPeerFile, writePeerFile } from "./peerFiles";
 import { randomBytes } from "node:crypto";
 
@@ -61,12 +61,13 @@ export class PeerMailbox {
     ]);
   }
 
-  async isActive(): Promise<boolean> {
+  async isActive(isVersionProbe?: (transfer: SharingTransfer) => boolean): Promise<boolean> {
     for (const member of this.members) {
       const syncs = await this.store["listSentCredentialSyncs"]!(member.profile.userId, member.token) as { state: string }[];
-      const transfers = await this.store["listSentTransfers"]!(member.profile.userId, member.token) as { state: string }[];
+      const transfers = await this.store["listSentTransfers"]!(member.profile.userId, member.token) as SharingTransfer[];
       if (syncs.some((sync) => sync.state === "active") ||
-          transfers.some((transfer) => transfer.state === "pending" || transfer.state === "delivered")) {
+          transfers.some((transfer) => transfer.state === "delivered" ||
+            (transfer.state === "pending" && !isVersionProbe?.(transfer)))) {
         return true;
       }
     }

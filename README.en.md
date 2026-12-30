@@ -19,6 +19,8 @@ Open Dashboard → Settings → Account switching, or set `codexAccounts.account
 
 ### Upgrading follower devices
 
+If the primary shows “Resumes after follower upgrade” under Account sharing → Renewal sync, install the `0.1.22-l5` update with automatic recovery on the original follower and reload the VS Code window. Earlier builds with the same version number can report their version but cannot resume sharing automatically. Once both devices are online, the primary verifies the pairing and version before sharing the original accounts again. The primary can select “Cancel auto-resume” while waiting. [See the recovery conditions](docs/ACCOUNT_SHARING.md#升级后自动恢复) (Chinese).
+
 Quit the desktop app and reload the original VS Code profile after updating. Keep the existing pairing. Manager removes matching legacy access-only logins from the default desktop directory and matching macOS Keychain entry even when Manager credentials are missing. Active syncs can recover missing credentials from the original encrypted snapshot when available. Expired credentials still require primary renewal. This cannot revoke separate ChatGPT sessions or issued tokens.
 
 Only local VS Code threads matching the user, account and sharing period are moved automatically. Protect the private history-backups folder as it can contain other local conversations. Ambiguous records stay in place. Reload again after busy sessions become idle.

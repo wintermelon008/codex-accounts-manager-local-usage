@@ -183,7 +183,9 @@ async function runDashboardAction(
       if (!account) {
         throw new Error("找不到要归还的共享账号");
       }
-      if (account.credentialSync) {
+      // A version suspension clears the account marker. Its waiting row still
+      // identifies the exact relationship that the owner wants to cancel.
+      if (account.credentialSync || payload?.sharingSyncId?.trim()) {
         if (!(await ctx.accountSharing.stopCredentialSyncForAccount(account.id, payload?.sharingSyncId))) {
           throw new Error("该账号已停止续期同步");
         }

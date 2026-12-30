@@ -162,6 +162,17 @@ export function sortDashboardAccounts<
   );
 }
 
+function resolveAccountSyncRole(account: CodexAccountRecord, sharing: DashboardSharingViewModel | undefined) {
+  const marker = account.credentialSync;
+  const syncs = sharing?.credentialSyncs ?? [];
+  if (marker && !syncs.some((sync) => sync.syncId === marker.syncId && sync.state === "awaitingUpgrade")) {
+    return marker.role;
+  }
+  return syncs.some((sync) =>
+    sync.role === "primary" && sync.state !== "awaitingUpgrade" && sync.accountIds.includes(account.id)
+  ) ? "primary" : undefined;
+}
+
 function mapAccount(
   account: CodexAccountRecord,
   viewState: DashboardAccountViewState | undefined,
@@ -176,12 +187,7 @@ function mapAccount(
   deactivatedMailboxEmails?: ReadonlySet<string>
 ): DashboardAccountViewModel {
   const virtual = isSub2ApiAccount(account);
-  const credentialSyncRole: DashboardAccountViewModel["credentialSyncRole"] = virtual
-    ? undefined
-    : (account.credentialSync?.role ??
-      ((sharing?.credentialSyncs ?? []).some((sync) => sync.role === "primary" && sync.accountIds.includes(account.id))
-        ? "primary"
-        : undefined));
+  const credentialSyncRole = virtual ? undefined : resolveAccountSyncRole(account, sharing);
   const mailboxDeactivated =
     !virtual && deactivatedMailboxEmails?.has(normalizeDashboardEmail(account.email) ?? "") === true;
   const canToggleStatusBar =
@@ -314,11 +320,7 @@ export function resolveAccountUsageSources(
   if (!sharing) {
     return undefined;
   }
-  const accountSyncRole =
-    account.credentialSync?.role ??
-    ((sharing.credentialSyncs ?? []).some((sync) => sync.role === "primary" && sync.accountIds.includes(account.id))
-      ? "primary"
-      : undefined);
+  const accountSyncRole = resolveAccountSyncRole(account, sharing);
   if (!accountSyncRole) {
     return undefined;
   }
@@ -326,7 +328,7 @@ export function resolveAccountUsageSources(
     accountSyncRole === "primary"
       ? new Set(
           (sharing.credentialSyncs ?? [])
-            .filter((sync) => sync.role === "primary" && sync.accountIds.includes(account.id))
+            .filter((sync) => sync.role === "primary" && sync.state !== "awaitingUpgrade" && sync.accountIds.includes(account.id))
             .map((sync) => sync.syncId)
         )
       : undefined;

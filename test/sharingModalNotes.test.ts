@@ -78,6 +78,30 @@ beforeEach(() => {
   onAction.mockClear();
 });
 
+it.each([undefined, "direct"] as const)("cancels only the selected %s upgrade wait", (transport) => {
+  hooks.beginRender();
+  const modal = SharingModal({
+    open: true, lang: "zh", accountIds: [], pending: false, onAction, onClose: vi.fn(),
+    sharing: {
+      userId: "local", displayName: "Local", relayConfigured: true, pendingRequests: [],
+      peers: [{ userId: "peer", displayName: "Peer", relationship: "trusted", direct: true }],
+      credentialSyncs: [{
+        syncId: "waiting", transport, role: "primary", state: "awaitingUpgrade",
+        peerUserId: "peer", accountIds: ["account", "next"], version: 42
+      }]
+    }
+  });
+  const status = findNodes(modal, (node) => node.props.class === "sharing-peer-state")[0]!;
+  expect(String(status.props.children)).toContain("自动恢复");
+  expect(String(status.props.children)).not.toContain("版本 42");
+  const row = findNodes(modal, (node) => node.props.class === "sharing-peer-row")[0]!;
+  const controls = findNodes(row, (node) => node.type === "button");
+  expect(controls).toHaveLength(1);
+  expect(controls[0]!.props.children).toBe("取消自动恢复");
+  (controls[0]!.props as { onClick: () => void }).onClick();
+  expect(onAction).toHaveBeenCalledExactlyOnceWith("returnSharedAccount", "account", { sharingSyncId: "waiting" });
+});
+
 it("keeps an edited note across peer snapshots while refreshing untouched notes", () => {
   renderNotes(["old U280", "old Vserver"])[0]!.edit("typing a name");
   const fields = renderNotes(["old U280", "updated Vserver"]);

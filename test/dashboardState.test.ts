@@ -135,6 +135,26 @@ describe("buildMetrics", () => {
 });
 
 describe("resolveAccountTokenUsage", () => {
+  it("keeps waiting relationships out of shared usage even if a stale marker is still in the index", () => {
+    const account = { id: "a", email: "fixture@example.invalid", isActive: false, createdAt: 1, updatedAt: 1 };
+    const waiting = { syncId: "waiting", state: "awaitingUpgrade" as const, role: "primary" as const,
+      peerUserId: "old", accountIds: ["a"], version: 7 };
+    const source = { syncId: "waiting", accountId: "a", sourceRole: "follower" as const, sourceLabel: "Old", sourceUserId: "old" };
+    const sharing = {
+      userId: "primary", displayName: "Primary", relayConfigured: true, peers: [], pendingRequests: [],
+      credentialSyncs: [waiting], accountUsageSources: [source]
+    };
+    expect(resolveAccountUsageSources(account, undefined, undefined, sharing, "en")).toBeUndefined();
+    const stale = { ...account, credentialSync: { ...waiting, since: 1 } };
+    expect(resolveAccountUsageSources(stale, undefined, undefined, sharing, "en")).toBeUndefined();
+    const rows = resolveAccountUsageSources(stale, undefined, undefined, {
+      ...sharing,
+      credentialSyncs: [waiting, { ...waiting, state: "active", syncId: "other", peerUserId: "other" }],
+      accountUsageSources: [source, { ...source, syncId: "other", sourceUserId: "other" }]
+    }, "en");
+    expect(rows?.map((row) => row.sourceUserId)).toEqual(["primary", "other"]);
+  });
+
   it("does not reuse a legacy report from a past week even after a fresh scan", () => {
     const startAt = Date.parse("2026-12-29T07:35:42+08:00") / 1000;
     const resetAt = startAt + 7 * 86400;

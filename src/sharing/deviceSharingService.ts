@@ -45,6 +45,7 @@ export class DeviceSharingService implements vscode.Disposable {
       ...options,
       serializeImports: (operation) => this.imports.runExclusive("imports", operation),
       findOtherSync: (accountId) => this.findOtherSync(accountId, this.legacy),
+      sharedOnOtherRoute: (id, peer) => this.sharedOnOtherRoute(id, peer, this.legacy),
       receiveDirectMigration: (peer, message) => this.receiveLegacyMigration(peer, message)
     });
   }
@@ -231,7 +232,9 @@ export class DeviceSharingService implements vscode.Disposable {
   }
 
   async startCredentialSyncWithPeer(accountIds: readonly string[], peerUserId: string): Promise<void> {
-    await (await this.sharingServiceFor(peerUserId)).startCredentialSyncWithPeer(accountIds, peerUserId);
+    const target = await this.sharingServiceFor(peerUserId);
+    if (target !== this.legacy) await this.legacy.cancelPeerRecoveries(peerUserId.trim(), accountIds);
+    await target.startCredentialSyncWithPeer(accountIds, peerUserId);
   }
 
   async shareAccountsWithPeer(accountIds: readonly string[], peerUserId: string, expiresAt: number): Promise<void> {
@@ -255,9 +258,10 @@ export class DeviceSharingService implements vscode.Disposable {
 
   async stopCredentialSyncForAccount(accountId: string, syncId?: string): Promise<boolean> {
     await this.loadSessionsForAction();
-    const direct = [...this.sessions.values()].find((service) => service.getCredentialSyncs().some((sync) =>
-      sync.accountIds.includes(accountId) && (!syncId || sync.syncId === syncId)
-    ));
+    const direct = [...this.sessions.values()].find((service) =>
+      service.hasVersionRecovery(accountId, syncId) || service.getCredentialSyncs().some((sync) =>
+        sync.accountIds.includes(accountId) && (!syncId || sync.syncId === syncId)
+      ));
     return (direct ?? this.legacy).stopCredentialSyncForAccount(accountId, syncId);
   }
 
@@ -429,6 +433,8 @@ export class DeviceSharingService implements vscode.Disposable {
         return false;
       }
     }
+    await this.legacy.cancelPeerRecoveries(userId);
+    await this.sessions.get(userId)?.cancelPeerRecoveries(userId);
     await direct.remove(userId);
     await this.sessions.get(userId)?.dispose();
     this.sessions.delete(userId);
@@ -474,6 +480,8 @@ export class DeviceSharingService implements vscode.Disposable {
     const direct = new PeerSharing(
       this.directDirectory, () => this.legacy.getProfile(), () => this.legacy.getIdentityKeys(), this.onChanged,
       {
+        isOutgoingVersionProbe: (peerId, transferId) =>
+          this.sessions.get(peerId)?.hasVersionProbe(transferId) === true,
         lookupBackupAddress: (address) => {
           const configured = this.editor.workspace.getConfiguration("codexAccounts")
             .get<Record<string, unknown>>("sharingPeerBackupAddresses", {});
@@ -699,10 +707,15 @@ export class DeviceSharingService implements vscode.Disposable {
       ...(readOnly ? { ownsSharingLease: () => false, retainUsageRequests: true } : {}),
       serializeImports: (operation) => this.imports.runExclusive("imports", operation),
       findOtherSync: (accountId) => this.findOtherSync(accountId, service),
+      sharedOnOtherRoute: (accountId, peer) => this.sharedOnOtherRoute(accountId, peer, service),
       direct: {
         directory: path.join(this.directDirectory!, id, "local"),
         keys: this.legacy.getIdentityKeys(),
         peer: contact.profile,
+        pairingId: () => {
+          const current = direct.contacts.find((entry) => entry.profile.userId === id && entry.state === "trusted");
+          return current && (current.pairingId ?? "legacy");
+        },
         poll: () => direct.poll(id),
         lastExchangeAt: () => direct.lastExchangeAt(id),
         request: (route, init) => direct.request(id, route, init),
@@ -714,6 +727,12 @@ export class DeviceSharingService implements vscode.Disposable {
 
   private services(): AccountSharingService[] {
     return [...this.sessions.values(), this.legacy];
+  }
+
+  private sharedOnOtherRoute(accountId: string, peerId: string, caller: AccountSharingService): boolean {
+    return this.services().some((service) => service !== caller && service.getCredentialSyncs().some(
+      (sync) => sync.peerUserId === peerId && sync.accountIds.includes(accountId)
+    ));
   }
 
   private findOtherSync(accountId: string, caller: AccountSharingService): CredentialSyncRecord | undefined {

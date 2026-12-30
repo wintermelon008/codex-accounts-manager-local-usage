@@ -15,6 +15,7 @@ import {
 import { readPeerFile, writePeerFile } from "./peerFiles";
 import { PEER_INBOX_ROUTES, PeerMailbox, type PeerOperation } from "./peerMailbox";
 import { normalizePeerNote } from "./peerNote";
+import { VERSION_PROBE } from "./versionRecovery";
 import type { SharingPublicProfile } from "./types";
 
 const EXCHANGE_PATH = "/v1/sharing/exchange";
@@ -26,6 +27,8 @@ const BACKUP_RETRY_INTERVAL_MS = 30_000;
 
 export type PeerContact = {
   profile: SharingPublicProfile;
+  /** Local pairing generation. A reconnect preserves it, a new invitation after removal does not. */
+  pairingId?: string;
   note?: string;
   url?: string;
   invitation?: string;
@@ -52,6 +55,7 @@ type Reply = {
   error?: { message: string; statusCode: number };
 };
 type PeerSharingOptions = {
+  isOutgoingVersionProbe?: (peerId: string, transferId: string) => boolean;
   lookupBackupAddress?: (address: string) => string | undefined;
   acceptLegacyMigration?: (peer: SharingPublicProfile) => boolean;
 };
@@ -171,6 +175,7 @@ export class PeerSharing {
       url: invite.url,
       invitation: invite.token,
       note: prior?.note,
+      pairingId: prior?.state === "trusted" ? prior.pairingId : randomUUID(),
       state: prior?.state === "trusted" ? "trusted" : "pending"
     };
     // Persist the outgoing contact before the first exchange. The peer may
@@ -289,6 +294,7 @@ export class PeerSharing {
     }
     if (accept) {
       await this.mailbox(contact);
+      contact.pairingId = randomUUID();
     }
     contact.state = accept ? "trusted" : "removed";
     await this.save();
@@ -306,7 +312,7 @@ export class PeerSharing {
         throw new Error(reply.error.message);
       }
     } else {
-      if (contact.state === "trusted" && await (await this.mailbox(contact)).isActive()) {
+      if (contact.state === "trusted" && await this.hasActiveSharing(contact)) {
         throw new Error("请先停止该好友的续期同步并归还借出的账号");
       }
       contact.state = "removed";
@@ -546,13 +552,14 @@ export class PeerSharing {
       await this.mailbox(contact);
       contact.state = "trusted";
       contact.migration = "connected";
+      contact.pairingId = randomUUID();
       await this.save();
       this.onChanged();
     }
     const cacheKey = `${profile.userId}/${requestData.id}`;
     const result: Reply = { id: requestData.id, state: contact.state };
     if (requestData.leave && contact.state !== "removed") {
-      if (contact.state === "trusted" && await (await this.mailbox(contact)).isActive()) {
+      if (contact.state === "trusted" && await this.hasActiveSharing(contact)) {
         result.error = { statusCode: 409, message: "请先停止该好友的续期同步并归还借出的账号" };
       } else {
         contact.state = "removed";
@@ -606,6 +613,23 @@ export class PeerSharing {
   private reply(response: ServerResponse, status: number, data: unknown): void {
     response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
     response.end(JSON.stringify(data));
+  }
+
+  private async hasActiveSharing(contact: PeerContact): Promise<boolean> {
+    // Version probes use the existing encrypted message queue, but contain no
+    // loan. They must not keep either side from removing a friend.
+    return (await this.mailbox(contact)).isActive((transfer) => {
+      const self = this.local().userId;
+      if (transfer.fromUserId === self) {
+        return this.options.isOutgoingVersionProbe?.(contact.profile.userId, transfer.id) === true;
+      }
+      try {
+        const body = decryptSharingPayload(transfer.envelope, this.keys(), self, contact.profile) as { schema?: string };
+        return body?.schema === VERSION_PROBE;
+      } catch {
+        return false;
+      }
+    });
   }
 
   private mailbox(contact: PeerContact): Promise<PeerMailbox> {

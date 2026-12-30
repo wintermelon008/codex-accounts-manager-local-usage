@@ -394,6 +394,7 @@ export function SharingModal(props: {
                   const peer = props.sharing?.peers.find((peer) => peer.userId === sync.peerUserId);
                   const peerNote = peer?.note?.trim();
                   const peerLabel = peerNote?.length ? peerNote : sync.peerDisplayName;
+                  const awaitingUpgrade = sync.state === "awaitingUpgrade";
                   return (
                     <div class="sharing-peer-row" key={sync.syncId}>
                       <div class="sharing-peer-copy">
@@ -406,13 +407,15 @@ export function SharingModal(props: {
                         <code>{sync.peerUserId}</code>
                         <span class="sharing-peer-state">
                           {sync.transport === "direct" ? localized("直连 · ", "直連 · ", "Direct · ") : ""}
-                          {sync.state === "pending"
-                            ? localized("等待同步", "等待同步", "Waiting to sync")
-                            : localized(
-                                `账号 ${sync.accountIds.length} · 版本 ${sync.version}`,
-                                `帳號 ${sync.accountIds.length} · 版本 ${sync.version}`,
-                                `${sync.accountIds.length} account(s) · version ${sync.version}`
-                              )}
+                          {awaitingUpgrade
+                            ? localized("等待从端升级 · 自动恢复", "等待從端升級 · 自動恢復", "Resumes after follower upgrade")
+                            : sync.state === "pending"
+                              ? localized("等待同步", "等待同步", "Waiting to sync")
+                              : localized(
+                                  `账号 ${sync.accountIds.length} · 版本 ${sync.version}`,
+                                  `帳號 ${sync.accountIds.length} · 版本 ${sync.version}`,
+                                  `${sync.accountIds.length} account(s) · version ${sync.version}`
+                                )}
                         </span>
                       </div>
                       {sync.role === "primary" && sync.state === "active" && !sync.transport && peer?.direct ? (
@@ -437,9 +440,11 @@ export function SharingModal(props: {
                           })
                         }
                       >
-                        {sync.role === "follower"
-                          ? localized("归还账号", "歸還帳號", "Return account")
-                          : localized("停止同步", "停止同步", "Stop sync")}
+                        {awaitingUpgrade
+                          ? localized("取消自动恢复", "取消自動恢復", "Cancel auto-resume")
+                          : sync.role === "follower"
+                            ? localized("归还账号", "歸還帳號", "Return account")
+                            : localized("停止同步", "停止同步", "Stop sync")}
                       </button>
                     </div>
                   );

@@ -68,6 +68,25 @@ it("does not redisplay resolved or expired grace warnings on the next startup", 
   expect(text).not.toContain("宽限期将于");
 });
 
+it.each(["outdated", "unknownExpired"] as const)("distinguishes recoverable %s restrictions from legacy stops", async (reason) => {
+  await queueSharingNotice(root, { ...notice, reason, deadline: undefined, autoRestore: true });
+  const window = openWindow();
+  await delivered();
+  const text = JSON.stringify(window.showWarningMessage.mock.calls);
+  expect(text).toContain("支持自动恢复的 l5");
+  expect(text).toContain("自动恢复");
+  expect(text).not.toContain("重新共享");
+});
+
+it("keeps the manual recovery instruction for quota mismatches", async () => {
+  await queueSharingNotice(root, { ...notice, reason: "cycleMismatch", deadline: undefined, autoRestore: true });
+  const window = openWindow();
+  await delivered();
+  const text = JSON.stringify(window.showWarningMessage.mock.calls);
+  expect(text).toContain("重新共享");
+  expect(text).not.toContain("自动恢复");
+});
+
 it("can queue other restrictions while the first modal is open, without overlapping across windows", async () => {
   let dismiss!: () => void;
   const held = new Promise<void>((resolve) => { dismiss = resolve; });

@@ -26,6 +26,7 @@ describe("AnnouncementService", () => {
     const service = new AnnouncementService(storage, root);
     process.env["CODEX_ACCOUNTS_ANNOUNCEMENT_DEV_LOCAL"] = "1";
     const notice = "ann-2026-12-30-codex-accounts-0-1-22-l5-follower-version";
+    const feature = "ann-2026-12-30-codex-accounts-0-1-22-l5-auto-resume";
     const previous = "ann-2026-12-29-codex-accounts-0-1-22-l4-usage";
     await service.markAsRead(previous);
     const legacy = { reportsFollowerVersion: false, locale: "zh-CN" };
@@ -39,10 +40,14 @@ describe("AnnouncementService", () => {
 
     const old = { ...legacy, version: "0.1.22-l4", locale: "en" };
     expect((await service.getState(old)).popupAnnouncement?.content).toContain("24 hours");
-    const current = await service.getState({ version: "0.1.22-l5", locale: "zh" });
-    expect(current.popupAnnouncement).toBeNull();
-    expect(current.unreadIds).not.toContain(notice);
-    expect(current.announcements.map((item) => item.id)).toContain(previous);
+    for (const version of ["0.1.22-l5", "0.1.22-l6"]) {
+      const current = await service.getState({ version, locale: "zh" });
+      expect(current.popupAnnouncement).toBeNull();
+      expect(current.unreadIds).not.toContain(notice);
+      expect(current.announcements).toMatchObject([
+        { id: feature, releaseVersion: "0.1.22-l5", popup: false }
+      ]);
+    }
     await service.markAsRead(notice);
     expect((await service.getState(old)).popupAnnouncement).toBeNull();
   });

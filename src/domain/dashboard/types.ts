@@ -447,7 +447,7 @@ export interface DashboardCredentialSyncViewModel {
   syncId: string;
   transport?: "direct";
   role: "primary" | "follower";
-  state: "pending" | "active";
+  state: "pending" | "active" | "awaitingUpgrade";
   peerUserId: string;
   peerDisplayName?: string;
   accountIds: string[];

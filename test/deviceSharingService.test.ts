@@ -717,6 +717,14 @@ async function syncAndRead(primary: Device, follower: Device, id: string) {
   return primary.service.getDashboardView().accountUsageSources?.find((source) => source.accountId === id);
 }
 
+async function restartDevice(device: Device, options: SharingServiceOptions) {
+  await device.service.dispose();
+  const service = new DeviceSharingService(device.context, device.repo, vi.fn(), options);
+  devices.find((entry) => entry.service === device.service)!.service = service;
+  device.service = service;
+  await service.initialize();
+}
+
 async function notices(device: Device) {
   const filename = path.join(getPrivateStatePaths(device.context).root, "sharing-notices-v1.json");
   return JSON.parse(await readFile(filename, "utf8")).pending as Array<{ title: string; detail: string; deadline?: number }>;
@@ -773,13 +781,7 @@ it.each(["direct", "relay"])("starts the %s legacy grace period on receipt and e
     clock.now += 3 * 3600_000;
     await expect.poll(async () => (await syncAndRead(primary, follower, id))?.receivedAt, { timeout: 5000 }).toBe(clock.now);
     expect(await notices(primary)).toMatchObject([{ deadline: clock.now + 24 * 3600_000 }]);
-    await primary.service.dispose();
-    const restarted = new DeviceSharingService(primary.context, primary.repo, vi.fn(), {
-      ...options, managerVersion: "0.1.22-l8", now: () => clock.now
-    });
-    devices.find((device) => device.service === primary.service)!.service = restarted;
-    primary.service = restarted;
-    await restarted.initialize();
+    await restartDevice(primary, { ...options, managerVersion: "0.1.22-l8", now: () => clock.now });
     clock.now += 24 * 3600_000 - 1;
     await primary.service.poll();
     expect(primary.service.getDashboardView().credentialSyncs?.some((s) => s.accountIds.includes(id))).toBe(true);
@@ -800,13 +802,7 @@ it.each(["direct", "relay"])("keeps the original %s share when a legacy follower
     const initial = (await follower.repo.getAccount(id))?.credentialSync?.syncId;
     expect(initial).toBeDefined();
     const first = primary.service.getDashboardView().accountUsageSources![0]!.calculatedAt!;
-    await follower.service.dispose();
-    const upgraded = new DeviceSharingService(follower.context, follower.repo, vi.fn(), {
-      ...options, managerVersion: "0.1.22-l8"
-    });
-    devices.find((device) => device.service === follower.service)!.service = upgraded;
-    follower.service = upgraded;
-    await upgraded.initialize();
+    await restartDevice(follower, { ...options, managerVersion: "0.1.22-l8" });
     await primary.service.refreshRemoteAccountUsage(id);
     await expect.poll(async () => (await syncAndRead(primary, follower, id))?.calculatedAt, { timeout: 5000 })
       .toBeGreaterThan(first);
@@ -815,10 +811,185 @@ it.each(["direct", "relay"])("keeps the original %s share when a legacy follower
     await primary.repo.updateTokens(id, next);
     await expect.poll(async () => {
       await primary.service.poll();
-      await upgraded.poll();
+      await follower.service.poll();
       return (await follower.repo.getTokens(id))?.accessToken;
     }, { timeout: 5000 }).toBe(next.accessToken);
     expect((await follower.repo.getAccount(id))?.credentialSync?.syncId).toBe(initial);
+  });
+}, 15_000);
+
+it.each(["direct", "relay"])("restores only the original %s account after the same follower upgrades", async (mode) => {
+  for (const version of ["0.1.22-l5", ""]) {
+    await withPolicyPair(mode, version, async (primary, follower, clock, options) => {
+      // For unversioned peers use the actual packaged release on both sides
+      // after the upgrade, including a rebuild with the same l5 number.
+      const upgraded = { ...options, ...(version && { managerVersion: "0.1.22-l8" }), now: () => clock.now };
+      if (!version) await restartDevice(primary, upgraded);
+      const id = await shareForPolicy(primary, follower, "recovery");
+      const original = primary.service.getDashboardView().credentialSyncs![0]!.syncId;
+      if (!version) {
+        await expect.poll(async () => (await syncAndRead(primary, follower, id))?.receivedAt, { timeout: 5000 })
+          .toBe(clock.now);
+        clock.now += 24 * 3600_000;
+      }
+      const rows = () => primary.service.getDashboardView().credentialSyncs;
+      await expect.poll(async () => {
+        await syncAndRead(primary, follower, id);
+        return rows();
+      }, { timeout: 5000 }).toMatchObject([{ state: "awaitingUpgrade", syncId: original, accountIds: [id] }]);
+      await expect.poll(async () => {
+        await syncAndRead(primary, follower, id);
+        return follower.repo.getAccount(id);
+      }, { timeout: 5000 }).toBeUndefined();
+
+      const other = await addAccount(primary, "never-shared");
+      await restartDevice(primary, upgraded);
+      for (let i = 0; i < 3; i++) await syncAndRead(primary, follower, id);
+      expect(await follower.repo.getAccount(id)).toBeUndefined();
+      expect(rows()).toMatchObject([{ state: "awaitingUpgrade", syncId: original }]);
+      await restartDevice(follower, upgraded);
+      clock.now += 6 * 60_000;
+      await expect.poll(async () => {
+        await syncAndRead(primary, follower, id);
+        return (await follower.repo.getAccount(id))?.credentialSync;
+      }, { timeout: 5000 }).toMatchObject({ role: "follower", peerUserId: primary.id });
+      const restored = (await follower.repo.getAccount(id))!.credentialSync!.syncId;
+      expect(restored).not.toBe(original);
+      const next = credentials("recovery", 2);
+      await primary.repo.updateTokens(id, next);
+      await expect.poll(async () => {
+        await syncAndRead(primary, follower, id);
+        return (await follower.repo.getTokens(id))?.accessToken;
+      }, { timeout: 5000 }).toBe(next.accessToken);
+      expect(await follower.repo.getAccount(other)).toBeUndefined();
+      expect(rows()).toMatchObject([{ state: "active", syncId: restored, accountIds: [id] }]);
+    });
+  }
+}, 25_000);
+
+async function expectStoppedAfterUpgrade(
+  primary: Device, follower: Device, id: string, clock: { now: number }, options: SharingServiceOptions
+) {
+  const now = () => clock.now;
+  await restartDevice(primary, { ...options, managerVersion: "0.1.22-l8", now });
+  await restartDevice(follower, { ...options, managerVersion: "0.1.22-l9", now });
+  clock.now += 6 * 60_000;
+  for (let i = 0; i < 4; i++) await syncAndRead(primary, follower, id);
+  expect(primary.service.getDashboardView().credentialSyncs).toEqual([]);
+  expect(await follower.repo.getAccount(id)).toBeUndefined();
+}
+
+it.each(["direct", "relay"])("does not restore a cancelled or manually stopped %s share", async (mode) => {
+  for (const cancelWaiting of [true, false]) {
+    await withPolicyPair(mode, cancelWaiting ? "0.1.22-l5" : "0.1.22-l8", async (primary, follower, clock, options) => {
+      const id = await shareForPolicy(primary, follower, "cancel");
+      const original = primary.service.getDashboardView().credentialSyncs![0]!.syncId;
+      await follower.service.poll();
+      expect(await follower.repo.getAccount(id)).toBeDefined();
+      if (cancelWaiting) {
+        await expect.poll(async () => {
+          await syncAndRead(primary, follower, id);
+          return primary.service.getDashboardView().credentialSyncs?.[0]?.state;
+        }, { timeout: 5000 }).toBe("awaitingUpgrade");
+      }
+      expect(await primary.service.stopCredentialSyncForAccount(id, original)).toBe(true);
+      await follower.service.poll();
+      await expectStoppedAfterUpgrade(primary, follower, id, clock, options);
+    });
+  }
+}, 20_000);
+
+async function waitForVersionSuspension(primary: Device, follower: Device) {
+  const id = await shareForPolicy(primary, follower, "suspended");
+  await expect.poll(async () => {
+    await syncAndRead(primary, follower, id);
+    return primary.service.getDashboardView().credentialSyncs;
+  }, { timeout: 5000 }).toMatchObject([{ state: "awaitingUpgrade", accountIds: [id] }]);
+  await follower.service.poll();
+  expect(await follower.repo.getAccount(id)).toBeUndefined();
+  return id;
+}
+
+it.each(["direct", "relay"])("cancellation wins over an unconsumed %s upgrade reply", async (mode) => {
+  await withPolicyPair(mode, "0.1.22-l5", async (primary, follower, clock, options) => {
+    const id = await waitForVersionSuspension(primary, follower);
+    const old = primary.service.getDashboardView().credentialSyncs![0]!;
+    clock.now += 6 * 60_000;
+    await restartDevice(follower, { ...options, managerVersion: "0.1.22-l8", now: () => clock.now });
+    await primary.service.poll();
+    await follower.service.poll();
+    expect(await primary.service.stopCredentialSyncForAccount(id, old.syncId)).toBe(true);
+    await expectStoppedAfterUpgrade(primary, follower, id, clock, options);
+  });
+}, 15_000);
+
+it("recovers without restarting the primary after a lost Relay stop response", async () => {
+  await withPolicyPair("relay", "0.1.22-l5", async (primary, follower, clock, options) => {
+    const send = network.fetchWithTimeout;
+    let dropped = false;
+    const intercepted = vi.spyOn(network, "fetchWithTimeout").mockImplementation(async (url, ...args) => {
+      const response = await send(url, ...args);
+      if (!dropped && String(url).endsWith("/stop")) {
+        dropped = true;
+        throw new NetworkError("test stop response lost");
+      }
+      return response;
+    });
+    try {
+      const id = await waitForVersionSuspension(primary, follower);
+      expect(dropped).toBe(true);
+      await restartDevice(follower, { ...options, managerVersion: "0.1.22-l6", now: () => clock.now });
+      clock.now += 6 * 60_000;
+      await expect.poll(async () => {
+        await syncAndRead(primary, follower, id);
+        return (await follower.repo.getAccount(id))?.credentialSync?.peerUserId;
+      }, { timeout: 5000 }).toBe(primary.id);
+    } finally {
+      intercepted.mockRestore();
+    }
+  });
+}, 15_000);
+
+it("does not restore an old grant after the follower unpairs and pairs again with the same identity", async () => {
+  await withPolicyPair("direct", "0.1.22-l5", async (primary, follower, clock, options) => {
+    const id = await waitForVersionSuspension(primary, follower);
+    expect(await follower.service.removePeer(primary.id, true)).toBe(true);
+    await pair(primary, follower);
+    await expectStoppedAfterUpgrade(primary, follower, id, clock, options);
+  });
+}, 15_000);
+
+it.each(["direct", "relay"])("drops a pending %s recovery when the owner removes and reimports the account", async (mode) => {
+  await withPolicyPair(mode, "0.1.22-l5", async (primary, follower, clock, options) => {
+    const id = await waitForVersionSuspension(primary, follower);
+    await primary.repo.removeAccount(id);
+    expect(await addAccount(primary, "suspended")).toBe(id);
+    await expectStoppedAfterUpgrade(primary, follower, id, clock, options);
+  });
+}, 15_000);
+
+it.each(["direct", "relay"])("does not schedule recovery for a %s cycle mismatch", async (mode) => {
+  await withPolicyPair(mode, "0.1.22-l8", async (primary, follower, clock, options) => {
+    const id = await addAccount(primary, "cycle-only");
+    const reset = Math.floor(clock.now / 1000) + 3600;
+    const weekly = {
+      weeklyResetTime: reset, weeklyWindowMinutes: 10080, weeklyWindowPresent: true,
+      weeklyPercentage: 65, hourlyPercentage: 100, codeReviewPercentage: 100
+    };
+    await primary.repo.updateQuota(id, weekly);
+    vi.mocked(follower.repo.refreshSharedAccountQuota).mockImplementation(async (accountId) =>
+      follower.repo.updateQuota(accountId, { ...weekly, weeklyResetTime: reset + 86400 }));
+    await primary.service.startCredentialSyncWithPeer([id], follower.id);
+    await follower.service.poll();
+    expect(await follower.repo.getAccount(id)).toBeDefined();
+    await expect.poll(async () => {
+      await syncAndRead(primary, follower, id);
+      return follower.repo.getAccount(id);
+    }, { timeout: 5000 }).toBeUndefined();
+    expect(primary.service.getDashboardView().credentialSyncs).toEqual([]);
+    vi.mocked(follower.repo.refreshSharedAccountQuota).mockImplementation(async (accountId) =>
+      follower.repo.updateQuota(accountId, weekly));
+    await expectStoppedAfterUpgrade(primary, follower, id, clock, options);
   });
 }, 15_000);
 

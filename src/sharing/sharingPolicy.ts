@@ -26,6 +26,15 @@ export function reportedVersion(value: unknown): string {
   return typeof value === "string" && release(value) ? value : "";
 }
 
+export function canResumeVersion(local: string, reply: unknown, prior?: string): boolean {
+  const primary = release(local);
+  const peer = release(reply);
+  const stopped = release(prior);
+  if (!primary || !peer || primary.base !== peer.base) return false;
+  if (prior !== undefined && (!stopped || stopped.base !== peer.base || peer.number <= stopped.number)) return false;
+  return primary.number - peer.number < 3;
+}
+
 /** A managed Linux installation only contains out/ and its runtime manifest. */
 export function installedManagerVersion(): string {
   try {
